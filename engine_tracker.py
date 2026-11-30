@@ -22,19 +22,26 @@ from bs4 import BeautifulSoup
 
 TARGET_URL = "https://mope.io/"
 BASE_DIR = Path(__file__).parent
+ASSETS_DIR = (BASE_DIR / "xeno_port") if (BASE_DIR / "xeno_port").is_dir() else BASE_DIR
 STORAGE_DIR = BASE_DIR / "mope_scripts"
 CHECK_INTERVAL_SECONDS = 600
 REQUEST_TIMEOUT = 30
 
 AUTO_PORT_SCRIPT = BASE_DIR / "engine_port.py"
 FULL_JS = BASE_DIR / "mope_full.js"
+VERSION_FILE = BASE_DIR / "version.json"
+EXTENSION_DIR = BASE_DIR / "extension"
 PAGE_CACHE_FILE = STORAGE_DIR / "_page_cache.json"
 LAST_REPORT_FILE = STORAGE_DIR / "_last_report.json"
 EXTENSION_STATE_FILE = STORAGE_DIR / "_extension_state.json"
+DEPLOY_STATE_FILE = STORAGE_DIR / "_last_deploy.json"
+
+GITHUB_OWNER = os.environ.get("XENO_GITHUB_OWNER", "omriex").strip() or "omriex"
+GITHUB_REPO = os.environ.get("XENO_GITHUB_REPO", "Xeno-Modpack").strip() or "Xeno-Modpack"
+GITHUB_BRANCH = os.environ.get("XENO_GITHUB_BRANCH", "main").strip() or "main"
 
 EXTENSION_PREFIX = "Xeno Modpack"
-DEFAULT_BASE_VERSION = "8.1"
-XENO_BUILD_TAG = "XENO_8_1_LATEST"
+DEFAULT_BASE_VERSION = "8.2"
 DEFAULT_MOPE_MATCHES = [
     "https://mope.io/*",
     "https://www.mope.io/*",
@@ -45,7 +52,11 @@ DEFAULT_MOPE_MATCHES = [
 AUTO_PORT_TIMEOUT = 900
 AUTO_PORT_STATUS_SECONDS = 15
 
-XENO_WEBHOOK_URL = os.environ.get("XENO_WEBHOOK_URL", "").strip()
+DISCORD_WEBHOOK_URL = (
+    os.environ.get("DISCORD_WEBHOOK_URL")
+    or os.environ.get("XENO_WEBHOOK_URL")
+    or ""
+).strip()
 XENO_TG_BOT_TOKEN = os.environ.get("XENO_TG_BOT_TOKEN", "").strip()
 XENO_TG_CHAT_ID = os.environ.get("XENO_TG_CHAT_ID", "").strip()
 
@@ -104,9 +115,17 @@ def _engine_port_sha256() -> str | None:
         return None
     h = hashlib.sha256()
     h.update(AUTO_PORT_SCRIPT.read_bytes())
-    assets_dir = BASE_DIR / "xeno_port"
-    if assets_dir.is_dir():
-        for p in sorted(assets_dir.iterdir()):
+    asset_names = (
+        "ast_detect.mjs",
+        "mod_body.js",
+        "pre_adblock.js",
+        "gui.html",
+        "gui.css",
+        "menu_logo.png",
+    )
+    if ASSETS_DIR.is_dir():
+        for name in asset_names:
+            p = ASSETS_DIR / name
             if p.is_file():
                 h.update(p.name.encode("utf-8"))
                 h.update(p.read_bytes())
@@ -344,6 +363,8 @@ def run_auto_port(
     out_dir: Path,
     bundle_url: str | None = None,
     chunks_dir: Path | None = None,
+    version: str | None = None,
+    skip_runtime: bool = False,
 ) -> Path | None:
 
     if not AUTO_PORT_SCRIPT.exists():
@@ -368,6 +389,10 @@ def run_auto_port(
         "--json-report",
         str(json_report_path),
     ]
+    if version:
+        cmd.extend(["--version", version])
+    if skip_runtime or os.environ.get("XENO_SKIP_RUNTIME", "").strip() in ("1", "true", "yes"):
+        cmd.append("--skip-runtime")
     if bundle_url:
         cmd.extend(["--bundle-url", bundle_url])
     if chunks_dir and chunks_dir.is_dir() and any(chunks_dir.glob("*.js")):
@@ -480,32 +505,63 @@ def _parse_version_tuple(raw: str | None) -> tuple[int, int, int] | None:
     except ValueError:
         return None
 
-def _bump_version_patch(ver: tuple[int, int, int]) -> str:
-    return f"{ver[0]}.{ver[1]}.{ver[2] + 1}"
+def _bump_version(ver: tuple[int, int, int], raw: str | None = None) -> str:
+    parts = [p for p in (raw or "").strip().lstrip("vV").split(".") if p]
+    if len(parts) >= 3 and ver[2] > 0:
+        return f"{ver[0]}.{ver[1]}.{ver[2] + 1}"
+    return f"{ver[0]}.{ver[1] + 1}"
 
-def _discover_latest_extension() -> tuple[tuple[int, int, int] | None, Path | None]:
-
+def _discover_latest_extension() -> tuple[tuple[int, int, int] | None, str | None, Path | None]:
     best_ver: tuple[int, int, int] | None = None
+    best_raw: str | None = None
     best_dir: Path | None = None
-    if not BASE_DIR.is_dir():
-        return None, None
-    for entry in BASE_DIR.iterdir():
-        if not entry.is_dir():
-            continue
-        m = _EXT_DIR_VERSION_RE.match(entry.name.strip())
-        if not m:
-            continue
-        ver = _parse_version_tuple(m.group(1))
-        manifest_path = entry / "manifest.json"
-        manifest_data = _load_json_safe(manifest_path) if manifest_path.is_file() else None
-        if manifest_data:
-            mver = _parse_version_tuple(str(manifest_data.get("version") or ""))
-            if mver is not None and (ver is None or mver > ver):
-                ver = mver
+
+    def _consider(raw_ver: str | None, d: Path | None) -> None:
+        nonlocal best_ver, best_raw, best_dir
+        ver = _parse_version_tuple(raw_ver)
         if ver is not None and (best_ver is None or ver > best_ver):
             best_ver = ver
-            best_dir = entry
-    return best_ver, best_dir
+            best_raw = (raw_ver or "").strip().lstrip("vV")
+            best_dir = d
+
+    ver_json = _load_json_safe(VERSION_FILE)
+    if ver_json and ver_json.get("version"):
+        _consider(str(ver_json["version"]), EXTENSION_DIR if EXTENSION_DIR.is_dir() else None)
+
+    if (EXTENSION_DIR / "manifest.json").is_file():
+        m_data = _load_json_safe(EXTENSION_DIR / "manifest.json")
+        if m_data and m_data.get("version"):
+            _consider(str(m_data["version"]), EXTENSION_DIR)
+
+    ext_state = _load_json_safe(EXTENSION_STATE_FILE) or {}
+    if ext_state.get("last_version"):
+        _consider(str(ext_state["last_version"]), EXTENSION_DIR if EXTENSION_DIR.is_dir() else None)
+
+    if BASE_DIR.is_dir():
+        for entry in BASE_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            m = _EXT_DIR_VERSION_RE.match(entry.name.strip())
+            if not m:
+                continue
+            raw_v = m.group(1)
+            manifest_path = entry / "manifest.json"
+            manifest_data = _load_json_safe(manifest_path) if manifest_path.is_file() else None
+            if manifest_data and manifest_data.get("version"):
+                mv = _parse_version_tuple(str(manifest_data["version"]))
+                dv = _parse_version_tuple(raw_v)
+                if mv is not None and (dv is None or mv > dv):
+                    raw_v = str(manifest_data["version"])
+            _consider(raw_v, entry)
+
+    return best_ver, best_raw, best_dir
+
+def _compute_next_version() -> tuple[str | None, str]:
+    best_ver, best_raw, _ = _discover_latest_extension()
+    default_ver = _parse_version_tuple(DEFAULT_BASE_VERSION) or (8, 2, 0)
+    if best_ver is None or best_ver < default_ver:
+        return best_raw, DEFAULT_BASE_VERSION
+    return best_raw, _bump_version(best_ver, best_raw)
 
 _DEFAULT_ICON_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAO90lEQVR42u2deVBT1xrAk0AgCZsBBFGgCigk"
@@ -639,34 +695,34 @@ def generate_extension_folder(
     bundle_url: str | None = None,
     filename: str | None = None,
     version: str | None = None,
+    previous_version: str | None = None,
+    orig_sha256: str | None = None,
 ) -> Path:
 
     if not patched_js.is_file() or patched_js.stat().st_size == 0:
         raise FileNotFoundError(f"Patched bundle missing or empty: {patched_js}")
 
-    folder_ver, template_dir = _discover_latest_extension()
-    ext_state = _load_json_safe(EXTENSION_STATE_FILE) or {}
-    state_ver = _parse_version_tuple(str(ext_state.get("last_version") or ""))
-
+    _, prev_raw, template_dir = _discover_latest_extension()
     if version:
         next_ver = version.strip().lstrip("vV")
     else:
-        default_ver = _parse_version_tuple(DEFAULT_BASE_VERSION) or (6, 5, 1)
-        existing = [v for v in (folder_ver, state_ver) if v is not None]
-        if not existing or max(existing) < default_ver:
-            next_ver = DEFAULT_BASE_VERSION
-        else:
-            next_ver = _bump_version_patch(max(existing))
+        _, next_ver = _compute_next_version()
 
-    ext_name = f"{EXTENSION_PREFIX} {next_ver}"
-    ext_dir = BASE_DIR / ext_name
+    ext_dir = EXTENSION_DIR
     ext_dir.mkdir(parents=True, exist_ok=True)
 
     matches = list(DEFAULT_MOPE_MATCHES)
     if template_dir and (template_dir / "manifest.json").is_file():
         tpl_manifest = _load_json_safe(template_dir / "manifest.json")
         if tpl_manifest and isinstance(tpl_manifest.get("host_permissions"), list):
-            extra = [h for h in tpl_manifest["host_permissions"] if isinstance(h, str) and h.startswith("https://")]
+            extra = [
+                h for h in tpl_manifest["host_permissions"]
+                if isinstance(h, str)
+                and h.startswith("https://")
+                and "mope.io" in h
+                and "s3.mope.io" not in h
+                and "api.mope.io" not in h
+            ]
             if extra:
                 seen_m = set(matches)
                 for h in extra:
@@ -675,15 +731,20 @@ def generate_extension_folder(
                         matches.append(h)
 
     host_perms = list(matches)
-    for extra_host in ("https://s3.mope.io/*", "https://api.mope.io/*"):
+    for extra_host in (
+        "https://s3.mope.io/*",
+        "https://api.mope.io/*",
+        "https://raw.githubusercontent.com/*",
+        "https://cdn.jsdelivr.net/*",
+    ):
         if extra_host not in host_perms:
             host_perms.append(extra_host)
 
     manifest = {
         "manifest_version": 3,
-        "name": ext_name,
+        "name": EXTENSION_PREFIX,
         "version": next_ver,
-        "description": EXTENSION_PREFIX,
+        "description": f"{EXTENSION_PREFIX} — Auto-updating Mope.io client fetched from GitHub",
         "icons": {
             "16": "icon.png",
             "32": "icon.png",
@@ -691,11 +752,14 @@ def generate_extension_folder(
             "128": "icon.png",
         },
         "action": {
-            "default_title": ext_name,
+            "default_title": f"{EXTENSION_PREFIX} {next_ver}",
             "default_icon": "icon.png",
         },
         "permissions": [
             "declarativeNetRequest",
+            "storage",
+            "unlimitedStorage",
+            "alarms",
         ],
         "host_permissions": host_perms,
         "background": {
@@ -703,7 +767,7 @@ def generate_extension_folder(
         },
         "web_accessible_resources": [
             {
-                "resources": ["index.js"],
+                "resources": ["loader.js"],
                 "matches": matches,
             }
         ],
@@ -726,101 +790,301 @@ def generate_extension_folder(
     }
 
     url_filter = _resolve_bundle_url_filter(bundle_url, filename)
-    rules = [
+    rules: list[dict] = [
         {
             "id": 1,
             "priority": 1,
             "action": {
                 "type": "redirect",
                 "redirect": {
-                    "extensionPath": "/index.js",
+                    "extensionPath": "/loader.js",
                 },
             },
             "condition": {
-                "urlFilter": url_filter,
+                "regexFilter": r"^https://(?:www\.|v2\.|beta-us\.)?mope\.io/(?:c/)?index-[^/?#]+\.js(?:\?.*)?$",
                 "resourceTypes": [
                     "script",
                 ],
             },
         }
     ]
+    if url_filter and url_filter != "||mope.io/c/*.js":
+        rules.append(
+            {
+                "id": 2,
+                "priority": 2,
+                "action": {
+                    "type": "redirect",
+                    "redirect": {
+                        "extensionPath": "/loader.js",
+                    },
+                },
+                "condition": {
+                    "urlFilter": url_filter,
+                    "resourceTypes": [
+                        "script",
+                    ],
+                },
+            }
+        )
 
     background_js = (
-        "const _probeCache=new Map();\n"
-        "chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{\n"
-        "if(!msg||msg.type!=='xeno_probe'||typeof msg.url!=='string')return false;\n"
-        "const u=msg.url;\n"
-        "if(!u.startsWith('https://s3.mope.io/')&&!/^https:\\/\\/api\\.mope\\.io\\/inventory\\/skins\\/[^/]+\\/animation/i.test(u)){\n"
-        "sendResponse({ok:true,status:200});return false;\n"
-        "}\n"
-        "const hit=_probeCache.get(u);\n"
-        "if(hit&&hit.exp>Date.now()){sendResponse({ok:hit.ok,status:hit.status});return false;}\n"
-        "(async()=>{\n"
-        "let res=null;\n"
-        "try{\n"
-        "res=await fetch(u,{method:'HEAD',cache:'no-store'});\n"
-        "if(res&&(res.status===403||res.status===405))res=await fetch(u,{method:'GET'});\n"
-        "}catch(e){}\n"
-        "const status=res?res.status:0;\n"
-        "const ok=!!(res&&res.ok);\n"
-        "_probeCache.set(u,{ok,status,exp:Date.now()+(ok?86400000:604800000)});\n"
-        "if(_probeCache.size>1000)_probeCache.delete(_probeCache.keys().next().value);\n"
-        "sendResponse({ok,status});\n"
-        "})();\n"
-        "return true;\n"
+        f"const GITHUB_OWNER = '{GITHUB_OWNER}';\n"
+        f"const GITHUB_REPO = '{GITHUB_REPO}';\n"
+        f"const GITHUB_BRANCH = '{GITHUB_BRANCH}';\n"
+        "const RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}`;\n"
+        "const CDN_BASE = `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@${GITHUB_BRANCH}`;\n"
+        "const STORAGE_KEY = 'xeno_github_client_cache_v1';\n"
+        "const DYNAMIC_RULE_ID = 100;\n"
+        "const VERSION_CHECK_TTL_MS = 15000;\n\n"
+        "const _probeCache = new Map();\n"
+        "let _inflightClientPromise = null;\n\n"
+        "async function _fetchTextWithFallback(relPath) {\n"
+        "  const bust = `t=${Date.now()}`;\n"
+        "  const urls = [\n"
+        "    `${RAW_BASE}/${relPath}?${bust}`,\n"
+        "    `${CDN_BASE}/${relPath}?${bust}`,\n"
+        "  ];\n"
+        "  let lastErr = null;\n"
+        "  for (const url of urls) {\n"
+        "    try {\n"
+        "      const res = await fetch(url, { cache: 'no-store' });\n"
+        "      if (res && res.ok) return await res.text();\n"
+        "      lastErr = new Error(`HTTP ${res ? res.status : 0} from ${url}`);\n"
+        "    } catch (err) {\n"
+        "      lastErr = err;\n"
+        "    }\n"
+        "  }\n"
+        "  throw lastErr || new Error(`Failed to fetch ${relPath}`);\n"
+        "}\n\n"
+        "async function _syncDynamicBundleRule(urlFilter) {\n"
+        "  if (!urlFilter || typeof urlFilter !== 'string') return;\n"
+        "  const trimmed = urlFilter.trim();\n"
+        "  if (!trimmed || trimmed === '||mope.io/c/*.js') return;\n"
+        "  try {\n"
+        "    await chrome.declarativeNetRequest.updateDynamicRules({\n"
+        "      removeRuleIds: [DYNAMIC_RULE_ID],\n"
+        "      addRules: [{\n"
+        "        id: DYNAMIC_RULE_ID,\n"
+        "        priority: 2,\n"
+        "        action: { type: 'redirect', redirect: { extensionPath: '/loader.js' } },\n"
+        "        condition: { urlFilter: trimmed, resourceTypes: ['script'] },\n"
+        "      }],\n"
+        "    });\n"
+        "  } catch (e) {}\n"
+        "}\n\n"
+        "async function _loadCachedClient() {\n"
+        "  try {\n"
+        "    const data = await chrome.storage.local.get(STORAGE_KEY);\n"
+        "    const entry = data && data[STORAGE_KEY];\n"
+        "    return entry && typeof entry === 'object' ? entry : null;\n"
+        "  } catch (e) { return null; }\n"
+        "}\n\n"
+        "async function _saveCachedClient(entry) {\n"
+        "  try { await chrome.storage.local.set({ [STORAGE_KEY]: entry }); } catch (e) {}\n"
+        "}\n\n"
+        "async function _ensureLatestClient(forceCheck = false) {\n"
+        "  if (_inflightClientPromise) return _inflightClientPromise;\n"
+        "  _inflightClientPromise = (async () => {\n"
+        "    const cached = await _loadCachedClient();\n"
+        "    const now = Date.now();\n"
+        "    if (!forceCheck && cached && typeof cached.code === 'string' && cached.code.length > 0 && cached.checkedAt && now - cached.checkedAt < VERSION_CHECK_TTL_MS) {\n"
+        "      return { ok: true, code: cached.code, version: cached.version || 'latest', source: 'cache' };\n"
+        "    }\n"
+        "    try {\n"
+        "      const metaRaw = await _fetchTextWithFallback('version.json');\n"
+        "      const meta = JSON.parse(metaRaw);\n"
+        "      const remoteVer = typeof meta.version === 'string' ? meta.version : '';\n"
+        "      const remoteSha = typeof meta.sha256_client === 'string' ? meta.sha256_client : '';\n"
+        "      const remoteFilter = typeof meta.url_filter === 'string' ? meta.url_filter : '';\n"
+        "      if (remoteFilter) await _syncDynamicBundleRule(remoteFilter);\n"
+        "      const cacheMatches = cached && typeof cached.code === 'string' && cached.code.length > 0 && ((remoteSha && cached.sha256_client === remoteSha) || (!remoteSha && remoteVer && cached.version === remoteVer));\n"
+        "      if (cacheMatches) {\n"
+        "        await _saveCachedClient(Object.assign({}, cached, { checkedAt: now, url_filter: remoteFilter || cached.url_filter || '' }));\n"
+        "        return { ok: true, code: cached.code, version: remoteVer || cached.version || 'latest', source: 'cache-verified' };\n"
+        "      }\n"
+        "      const code = await _fetchTextWithFallback('mope_full.js');\n"
+        "      if (!code || code.length < 1000) throw new Error('Fetched mope_full.js was empty or invalid');\n"
+        "      const nextEntry = { version: remoteVer || 'latest', sha256_client: remoteSha, url_filter: remoteFilter, bundle_url: meta.bundle_url || '', code, checkedAt: now, updatedAt: now };\n"
+        "      await _saveCachedClient(nextEntry);\n"
+        "      try { chrome.action.setTitle({ title: remoteVer ? `Xeno Modpack ${remoteVer}` : 'Xeno Modpack' }); } catch (e) {}\n"
+        "      return { ok: true, code, version: nextEntry.version, source: 'github' };\n"
+        "    } catch (err) {\n"
+        "      if (cached && typeof cached.code === 'string' && cached.code.length > 0) {\n"
+        "        return { ok: true, code: cached.code, version: cached.version || 'cached', source: 'offline-cache' };\n"
+        "      }\n"
+        "      return { ok: false, error: err && err.message ? err.message : String(err) };\n"
+        "    }\n"
+        "  })().finally(() => { _inflightClientPromise = null; });\n"
+        "  return _inflightClientPromise;\n"
+        "}\n\n"
+        "try {\n"
+        "  chrome.alarms.create('xeno_github_sync', { periodInMinutes: 5 });\n"
+        "  chrome.alarms.onAlarm.addListener((alarm) => { if (alarm && alarm.name === 'xeno_github_sync') _ensureLatestClient(true); });\n"
+        "} catch (e) {}\n"
+        "chrome.runtime.onInstalled.addListener(() => { _ensureLatestClient(true); });\n"
+        "chrome.runtime.onStartup.addListener(() => { _ensureLatestClient(true); });\n\n"
+        "chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {\n"
+        "  if (!msg || typeof msg !== 'object') return false;\n"
+        "  if (msg.type === 'xeno_warmup') {\n"
+        "    _ensureLatestClient(false).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));\n"
+        "    return true;\n"
+        "  }\n"
+        "  if (msg.type === 'xeno_get_client') {\n"
+        "    _ensureLatestClient(!!msg.force).then((res) => sendResponse(res)).catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));\n"
+        "    return true;\n"
+        "  }\n"
+        "  if (msg.type === 'xeno_probe' && typeof msg.url === 'string') {\n"
+        "    const u = msg.url;\n"
+        "    if (!u.startsWith('https://s3.mope.io/') && !/^https:\\/\\/api\\.mope\\.io\\/inventory\\/skins\\/[^/]+\\/animation/i.test(u)) {\n"
+        "      sendResponse({ ok: true, status: 200 });\n"
+        "      return false;\n"
+        "    }\n"
+        "    const hit = _probeCache.get(u);\n"
+        "    if (hit && hit.exp > Date.now()) { sendResponse({ ok: hit.ok, status: hit.status }); return false; }\n"
+        "    (async () => {\n"
+        "      let res = null;\n"
+        "      try {\n"
+        "        res = await fetch(u, { method: 'HEAD', cache: 'no-store' });\n"
+        "        if (res && (res.status === 403 || res.status === 405)) res = await fetch(u, { method: 'GET' });\n"
+        "      } catch (e) {}\n"
+        "      const status = res ? res.status : 0;\n"
+        "      const ok = !!(res && res.ok);\n"
+        "      _probeCache.set(u, { ok, status, exp: Date.now() + (ok ? 86400000 : 604800000) });\n"
+        "      if (_probeCache.size > 1000) _probeCache.delete(_probeCache.keys().next().value);\n"
+        "      sendResponse({ ok, status });\n"
+        "    })();\n"
+        "    return true;\n"
+        "  }\n"
+        "  return false;\n"
         "});\n"
     )
+
     inject_js = (
-        f'console.log("{ext_name} successfully loaded!");\n'
         "try{if(document.documentElement)document.documentElement.dataset.xenoExtBridge='1';}catch(e){}\n"
+        "try{chrome.runtime.sendMessage({type:'xeno_warmup'},()=>{void chrome.runtime.lastError;});}catch(e){}\n"
+        "const _handledClientReqs=new Set();\n"
         "window.addEventListener('message',(ev)=>{\n"
         "if(ev.source!==window)return;\n"
         "const d=ev.data;\n"
-        "if(!d||d.__xenoProbe!=='req'||!d.id||typeof d.url!=='string')return;\n"
+        "if(!d||typeof d!=='object')return;\n"
+        "if(d.__xenoProbe==='req'&&d.id&&typeof d.url==='string'){\n"
         "try{\n"
         "chrome.runtime.sendMessage({type:'xeno_probe',url:d.url},(res)=>{\n"
         "const err=chrome.runtime.lastError;\n"
         "window.postMessage({__xenoProbe:'res',id:d.id,ok:err?true:!!(res&&res.ok),status:res?res.status:0},'*');\n"
         "});\n"
         "}catch(e){window.postMessage({__xenoProbe:'res',id:d.id,ok:true,status:0},'*');}\n"
+        "return;\n"
+        "}\n"
+        "if(d.__xenoClient==='req'&&d.id){\n"
+        "if(_handledClientReqs.has(d.id))return;\n"
+        "_handledClientReqs.add(d.id);\n"
+        "window.postMessage({__xenoClient:'ack',id:d.id},'*');\n"
+        "try{\n"
+        "chrome.runtime.sendMessage({type:'xeno_get_client'},(res)=>{\n"
+        "const err=chrome.runtime.lastError;\n"
+        "_handledClientReqs.delete(d.id);\n"
+        "if(err||!res){\n"
+        "window.postMessage({__xenoClient:'res',id:d.id,ok:false,error:(err&&err.message)||'Extension background unavailable'},'*');\n"
+        "return;\n"
+        "}\n"
+        "window.postMessage({__xenoClient:'res',id:d.id,ok:!!res.ok,code:res.code||'',version:res.version||'latest',source:res.source||'github',error:res.error||''},'*');\n"
+        "});\n"
+        "}catch(e){_handledClientReqs.delete(d.id);window.postMessage({__xenoClient:'res',id:d.id,ok:false,error:e&&e.message?e.message:String(e)},'*');}\n"
+        "}\n"
         "});\n"
     )
+
+    loader_js = (
+        "const requestClient=()=>new Promise((resolve,reject)=>{\n"
+        "const id='xc_'+Date.now()+'_'+Math.random().toString(36).slice(2,8);\n"
+        "let settled=false,acked=false,retryTimer=null;\n"
+        "const cleanup=()=>{clearTimeout(timeout);if(retryTimer){clearInterval(retryTimer);retryTimer=null;}window.removeEventListener('message',onMsg);};\n"
+        "const timeout=setTimeout(()=>{if(settled)return;settled=true;cleanup();reject(new Error('Timed out waiting for Xeno GitHub client'));},25000);\n"
+        "const onMsg=(ev)=>{\n"
+        "if(ev.source!==window)return;\n"
+        "const d=ev.data;if(!d||d.id!==id)return;\n"
+        "if(d.__xenoClient==='ack'){acked=true;if(retryTimer){clearInterval(retryTimer);retryTimer=null;}return;}\n"
+        "if(d.__xenoClient!=='res'||settled)return;\n"
+        "settled=true;cleanup();\n"
+        "if(d.ok&&typeof d.code==='string'&&d.code.length>0)resolve({code:d.code,version:d.version||'latest',source:d.source||'github'});\n"
+        "else reject(new Error(d.error||'Failed to fetch Xeno client from GitHub'));\n"
+        "};\n"
+        "window.addEventListener('message',onMsg);\n"
+        "const sendReq=()=>{if(!settled&&!acked)window.postMessage({__xenoClient:'req',id},'*');};\n"
+        "sendReq();retryTimer=setInterval(sendReq,60);\n"
+        "});\n"
+        "(async()=>{\n"
+        "try{\n"
+        "const{code,version,source}=await requestClient();\n"
+        "console.log(`Xeno Modpack ${version} loaded from GitHub (${source})!`);\n"
+        "const blob=new Blob([code],{type:'application/javascript'});\n"
+        "const blobUrl=URL.createObjectURL(blob);\n"
+        "try{await import(/* @vite-ignore */ blobUrl);}\n"
+        "catch(e){const s=document.createElement('script');s.type='module';s.textContent=code;(document.head||document.documentElement||document.body).appendChild(s);}\n"
+        "finally{setTimeout(()=>URL.revokeObjectURL(blobUrl),10000);}\n"
+        "}catch(err){console.error('[Xeno Modpack] Failed to load client from GitHub:',err);}\n"
+        "})();\n"
+    )
+
     icon_bytes = _find_extension_icon_bytes(template_dir)
 
-    _write_bytes_atomic(ext_dir / "index.js", patched_js.read_bytes())
     _write_json_atomic(ext_dir / "manifest.json", manifest)
     _write_json_atomic(ext_dir / "rules.json", rules)
     _write_text_atomic(ext_dir / "background.js", background_js)
     _write_text_atomic(ext_dir / "inject.js", inject_js)
+    _write_text_atomic(ext_dir / "loader.js", loader_js)
     _write_bytes_atomic(ext_dir / "icon.png", icon_bytes)
 
     index_sha = sha256_file(patched_js)
+    resolved_fn = filename or (Path(urlparse(bundle_url).path).name if bundle_url else None)
+    _write_json_atomic(
+        VERSION_FILE,
+        {
+            "version": next_ver,
+            "previous_version": previous_version or prev_raw,
+            "bundle_filename": resolved_fn,
+            "bundle_url": bundle_url,
+            "url_filter": url_filter,
+            "sha256_original": orig_sha256,
+            "sha256_client": index_sha,
+            "engine_port_sha256": _engine_port_sha256(),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
     _write_json_atomic(
         EXTENSION_STATE_FILE,
         {
             "last_version": next_ver,
             "last_extension_dir": ext_dir.name,
-            "last_bundle_filename": filename or (Path(urlparse(bundle_url).path).name if bundle_url else None),
+            "last_bundle_filename": resolved_fn,
             "last_bundle_url": bundle_url,
             "last_url_filter": url_filter,
             "last_index_sha256": index_sha,
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         },
     )
-    print(f"    Extension generated: {ext_dir} (version {next_ver}, filter {url_filter})")
+    print(f"    Extension updated: {ext_dir} (version {next_ver}, filter {url_filter})")
     return ext_dir
 
 def _ensure_extension_for_current(bundle_url: str | None, filename: str) -> Path | None:
 
     if not FULL_JS.is_file() or FULL_JS.stat().st_size == 0:
         return None
-    ext_state = _load_json_safe(EXTENSION_STATE_FILE) or {}
-    curr_sha = sha256_file(FULL_JS)
-    if ext_state.get("last_index_sha256") == curr_sha and ext_state.get("last_extension_dir"):
-        prev_dir = BASE_DIR / str(ext_state["last_extension_dir"])
-        if prev_dir.is_dir() and (prev_dir / "manifest.json").is_file() and (prev_dir / "index.js").is_file():
+    required_files = ("manifest.json", "rules.json", "background.js", "inject.js", "loader.js", "icon.png")
+    if EXTENSION_DIR.is_dir() and all((EXTENSION_DIR / f).is_file() for f in required_files) and VERSION_FILE.is_file():
+        ver_data = _load_json_safe(VERSION_FILE) or {}
+        if ver_data.get("sha256_client") == sha256_file(FULL_JS):
             return None
-    return generate_extension_folder(FULL_JS, bundle_url=bundle_url, filename=filename)
+    ver_data = _load_json_safe(VERSION_FILE) or {}
+    return generate_extension_folder(
+        FULL_JS,
+        bundle_url=bundle_url,
+        filename=filename,
+        version=ver_data.get("version"),
+        orig_sha256=ver_data.get("sha256_original"),
+    )
 
 def _mark_patch_failed(
     out_dir: Path,
@@ -845,7 +1109,12 @@ def _mark_patch_failed(
     })
     _write_json_atomic(out_dir / "_meta.json", meta)
 
-def process_script(url: str, html_chunks: list[str] | None = None) -> str | None:
+def process_script(
+    url: str,
+    html_chunks: list[str] | None = None,
+    target_version: str | None = None,
+    skip_runtime: bool = False,
+) -> str | None:
     filename = Path(urlparse(url).path).name
     if not filename.endswith(".js"):
         return None
@@ -881,7 +1150,13 @@ def process_script(url: str, html_chunks: list[str] | None = None) -> str | None
         if saved_chunks:
             print(f"    Cached {len(saved_chunks)} auxiliary chunk(s) in {out_dir / 'chunks'}")
 
-        modded = run_auto_port(out_dir, bundle_url=url, chunks_dir=out_dir / "chunks")
+        modded = run_auto_port(
+            out_dir,
+            bundle_url=url,
+            chunks_dir=out_dir / "chunks",
+            version=target_version,
+            skip_runtime=skip_runtime,
+        )
         if not modded:
             raise RuntimeError(f"auto-port did not produce mope_full.js for {filename}")
 
@@ -922,6 +1197,8 @@ def repatch_script(
     filename: str,
     fallback_url: str | None = None,
     html_chunks: list[str] | None = None,
+    target_version: str | None = None,
+    skip_runtime: bool = False,
 ) -> str | None:
 
     out_dir = script_out_dir(filename)
@@ -943,7 +1220,13 @@ def repatch_script(
             chunks_dir = out_dir / "chunks"
             saved_chunks = sorted(p.name for p in chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
 
-        modded = run_auto_port(out_dir, bundle_url=bundle_url, chunks_dir=out_dir / "chunks")
+        modded = run_auto_port(
+            out_dir,
+            bundle_url=bundle_url,
+            chunks_dir=out_dir / "chunks",
+            version=target_version,
+            skip_runtime=skip_runtime,
+        )
         if not modded:
             raise RuntimeError(f"auto-port did not produce mope_full.js for {filename}")
 
@@ -1073,29 +1356,66 @@ def _format_diff_summary(diff: dict, failed_error: str | None = None) -> str:
         lines.append(f"  degraded caps: {', '.join(diff.get('degraded_caps') or diff.get('newly_degraded_caps') or [])}")
     return "\n".join(lines)
 
-def send_webhook_alert(summary_text: str, diff_data: dict) -> None:
+def send_deployed_webhook(new_version: str) -> bool:
+    message = f"Xeno updated to latest version and client: {new_version}"
+    sent = False
 
-    if XENO_WEBHOOK_URL:
+    if DISCORD_WEBHOOK_URL:
         try:
             payload = (
-                {"content": f"```\n{summary_text[:1900]}\n```"}
-                if "discord" in XENO_WEBHOOK_URL.lower()
-                else {"text": summary_text[:3500], "diff": diff_data}
+                {"content": message}
+                if "discord" in DISCORD_WEBHOOK_URL.lower()
+                else {"content": message, "text": message, "version": new_version}
             )
-            HTTP_SESSION.post(XENO_WEBHOOK_URL, json=payload, timeout=10)
+            resp = HTTP_SESSION.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+            resp.raise_for_status()
+            print(f"    [+] Discord webhook notified: {message}")
+            sent = True
         except Exception as exc:
-            print(f"    [!] Webhook alert failed: {exc}")
+            print(f"    [!] Discord webhook alert failed: {exc}")
 
     if XENO_TG_BOT_TOKEN and XENO_TG_CHAT_ID:
         try:
             tg_url = f"https://api.telegram.org/bot{XENO_TG_BOT_TOKEN}/sendMessage"
             HTTP_SESSION.post(
                 tg_url,
-                json={"chat_id": XENO_TG_CHAT_ID, "text": summary_text[:4000]},
+                json={"chat_id": XENO_TG_CHAT_ID, "text": message},
                 timeout=10,
             )
+            sent = True
         except Exception as exc:
             print(f"    [!] Telegram alert failed: {exc}")
+
+    return sent
+
+def git_commit_and_push(new_version: str) -> bool:
+    if not (BASE_DIR / ".git").exists():
+        print("    [!] Skipping git push: no .git directory found")
+        return False
+    try:
+        subprocess.run(
+            ["git", "add", "mope_full.js", "version.json", "extension"],
+            cwd=str(BASE_DIR),
+            check=True,
+        )
+        diff_res = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"],
+            cwd=str(BASE_DIR),
+        )
+        if diff_res.returncode == 0:
+            print("    Git working tree unchanged; nothing to push.")
+            return False
+        subprocess.run(
+            ["git", "commit", "-m", f"chore: deploy Xeno Modpack {new_version}"],
+            cwd=str(BASE_DIR),
+            check=True,
+        )
+        subprocess.run(["git", "push"], cwd=str(BASE_DIR), check=True)
+        print(f"    [+] Pushed Xeno Modpack {new_version} to GitHub.")
+        return True
+    except Exception as exc:
+        print(f"    [!] Git commit/push failed: {exc}")
+        return False
 
 def _record_and_alert_report(out_dir: Path, filename: str, orig_size: int, failed_error: str | None = None) -> None:
     curr_report = _load_detect_report(out_dir / "_autoport_report.json")
@@ -1106,16 +1426,6 @@ def _record_and_alert_report(out_dir: Path, filename: str, orig_size: int, faile
     diff = diff_reports(prev_report, curr_report, filename, orig_size)
     summary = _format_diff_summary(diff, failed_error=failed_error)
     print(summary)
-
-    should_alert = bool(
-        failed_error
-        or prev_report is None
-        or diff.get("has_changes")
-        or curr_report.get("syntax_ok") is False
-        or curr_report.get("runtime_ok") is False
-    )
-    if should_alert:
-        send_webhook_alert(summary, diff)
 
     if not failed_error:
         _write_json_atomic(LAST_REPORT_FILE, curr_report)
@@ -1226,7 +1536,26 @@ def _print_detect_summary(out_dir: Path, filename: str, size: int) -> None:
         print("WARNING: report missing or incomplete — check _autoport_report.json")
     print("==========================")
 
-def check_once() -> dict:
+def _is_repo_up_to_date(filename: str) -> bool:
+    if not FULL_JS.is_file() or FULL_JS.stat().st_size == 0 or not VERSION_FILE.is_file():
+        return False
+    ver_data = _load_json_safe(VERSION_FILE)
+    if not ver_data:
+        return False
+    if ver_data.get("bundle_filename") != filename:
+        return False
+    current_ep_sha = _engine_port_sha256()
+    if current_ep_sha and ver_data.get("engine_port_sha256") != current_ep_sha:
+        return False
+    if ver_data.get("sha256_client") != sha256_file(FULL_JS):
+        return False
+    return True
+
+def check_once(
+    defer_notify: bool = False,
+    git_push: bool = False,
+    skip_runtime: bool = False,
+) -> dict:
     html, not_modified = fetch_page_conditional(TARGET_URL)
     if not_modified:
         print("    Page HTML unchanged (304 Not Modified — using cached asset graph).")
@@ -1235,9 +1564,25 @@ def check_once() -> dict:
     processed: list[str] = []
     skipped:   list[str] = []
     generated_extensions: list[str] = []
+    deployed_version: str | None = None
 
     if main_url:
         filename = Path(urlparse(main_url).path).name
+        if _is_repo_up_to_date(filename):
+            skipped.append(filename)
+            print(f"    Already up to date (version.json + mope_full.js): {filename}")
+            ext_dir = _ensure_extension_for_current(main_url, filename)
+            if ext_dir:
+                generated_extensions.append(ext_dir.name)
+            return {
+                "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "found_urls": [main_url],
+                "processed": processed,
+                "skipped": skipped,
+                "extensions": generated_extensions,
+                "deployed_version": deployed_version,
+            }
+
         cache_state = inspect_cached_bundle(filename)
         if cache_state == "up_to_date":
             skipped.append(filename)
@@ -1248,35 +1593,102 @@ def check_once() -> dict:
         elif cache_state == "patch_failed":
             skipped.append(filename)
         elif cache_state == "repatch":
-            name = repatch_script(filename, fallback_url=main_url, html_chunks=html_chunks)
+            prev_ver, next_ver = _compute_next_version()
+            name = repatch_script(
+                filename,
+                fallback_url=main_url,
+                html_chunks=html_chunks,
+                target_version=next_ver,
+                skip_runtime=skip_runtime,
+            )
             out_dir = script_out_dir(filename)
             orig = out_dir / "original.js"
             size = orig.stat().st_size if orig.exists() else 0
+            orig_sha = sha256_file(orig) if orig.is_file() else None
             if name:
                 processed.append(name)
                 _print_detect_summary(out_dir, name, size)
                 _record_and_alert_report(out_dir, name, size)
                 patched = out_dir / "mope_full.js"
-                ext_dir = generate_extension_folder(patched if patched.is_file() else FULL_JS, bundle_url=main_url, filename=name)
+                ext_dir = generate_extension_folder(
+                    patched if patched.is_file() else FULL_JS,
+                    bundle_url=main_url,
+                    filename=name,
+                    version=next_ver,
+                    previous_version=prev_ver,
+                    orig_sha256=orig_sha,
+                )
                 generated_extensions.append(ext_dir.name)
+                deployed_version = next_ver
             else:
                 meta = _load_json_safe(out_dir / "_meta.json") or {}
                 _record_and_alert_report(out_dir, filename, size, failed_error=meta.get("error") or "repatch failed")
         else:
-            name = process_script(main_url, html_chunks=html_chunks)
+            prev_ver, next_ver = _compute_next_version()
+            name = process_script(
+                main_url,
+                html_chunks=html_chunks,
+                target_version=next_ver,
+                skip_runtime=skip_runtime,
+            )
             out_dir = script_out_dir(filename)
             orig = out_dir / "original.js"
             size = orig.stat().st_size if orig.exists() else 0
+            orig_sha = sha256_file(orig) if orig.is_file() else None
             if name:
                 processed.append(name)
                 _print_detect_summary(out_dir, name, size)
                 _record_and_alert_report(out_dir, name, size)
                 patched = out_dir / "mope_full.js"
-                ext_dir = generate_extension_folder(patched if patched.is_file() else FULL_JS, bundle_url=main_url, filename=name)
+                ext_dir = generate_extension_folder(
+                    patched if patched.is_file() else FULL_JS,
+                    bundle_url=main_url,
+                    filename=name,
+                    version=next_ver,
+                    previous_version=prev_ver,
+                    orig_sha256=orig_sha,
+                )
                 generated_extensions.append(ext_dir.name)
+                deployed_version = next_ver
             else:
                 meta = _load_json_safe(out_dir / "_meta.json") or {}
                 _record_and_alert_report(out_dir, filename, size, failed_error=meta.get("error") or "patch failed")
+
+    if deployed_version:
+        _write_json_atomic(
+            DEPLOY_STATE_FILE,
+            {
+                "deployed": True,
+                "version": deployed_version,
+                "bundle_url": main_url,
+                "notified": False,
+                "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
+        if git_push:
+            pushed = git_commit_and_push(deployed_version)
+            if not pushed and (BASE_DIR / ".git").exists():
+                print("    [!] Skipping Discord notification because git push did not succeed.")
+                return {
+                    "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "found_urls": [main_url] if main_url else [],
+                    "processed": processed,
+                    "skipped": skipped,
+                    "extensions": generated_extensions,
+                    "deployed_version": deployed_version,
+                }
+        if not defer_notify:
+            if send_deployed_webhook(deployed_version):
+                _write_json_atomic(
+                    DEPLOY_STATE_FILE,
+                    {
+                        "deployed": True,
+                        "version": deployed_version,
+                        "bundle_url": main_url,
+                        "notified": True,
+                        "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    },
+                )
 
     return {
         "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1284,9 +1696,10 @@ def check_once() -> dict:
         "processed": processed,
         "skipped": skipped,
         "extensions": generated_extensions,
+        "deployed_version": deployed_version,
     }
 
-def _build_extension_from_latest_cache() -> Path:
+def _build_extension_from_latest_cache(skip_runtime: bool = False) -> Path:
 
     ensure_storage()
     latest_meta: dict = {}
@@ -1299,6 +1712,7 @@ def _build_extension_from_latest_cache() -> Path:
                 latest_mtime = mt
                 latest_meta = data
 
+    prev_ver, next_ver = _compute_next_version()
     current_ep_sha = _engine_port_sha256()
     cached_fn = latest_meta.get("filename")
     if cached_fn:
@@ -1311,7 +1725,12 @@ def _build_extension_from_latest_cache() -> Path:
         )
         if needs_repatch and orig_js.is_file() and orig_js.stat().st_size > 0:
             print(f"    [!] Detected updated engine_port.py or stale cache — re-patching {cached_fn} before building extension...")
-            repatched = repatch_script(cached_fn, fallback_url=latest_meta.get("url"))
+            repatched = repatch_script(
+                cached_fn,
+                fallback_url=latest_meta.get("url"),
+                target_version=next_ver,
+                skip_runtime=skip_runtime,
+            )
             if not repatched:
                 raise RuntimeError(f"Re-patch failed for {cached_fn}; extension not built")
 
@@ -1321,28 +1740,52 @@ def _build_extension_from_latest_cache() -> Path:
         FULL_JS,
         bundle_url=latest_meta.get("url"),
         filename=latest_meta.get("filename"),
+        version=next_ver,
+        previous_version=prev_ver,
+        orig_sha256=latest_meta.get("sha256_original"),
     )
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Mope.io Engine Tracker + Extension Builder")
     parser.add_argument("--once", action="store_true", help="Run a single poll/patch cycle and exit")
-    parser.add_argument("--build-extension", action="store_true", help="Generate the next Xeno Modpack extension folder from current mope_full.js and exit")
+    parser.add_argument("--build-extension", action="store_true", help="Generate/update Xeno Modpack extension folder from current mope_full.js and exit")
+    parser.add_argument("--skip-runtime", action="store_true", help="Skip Playwright runtime check during engine_port.py")
+    parser.add_argument("--git-push", action="store_true", help="Commit and push deployed mope_full.js, version.json, and extension/ to GitHub before notifying")
+    parser.add_argument("--defer-notify", action="store_true", help="Record deployed version without sending Discord webhook immediately")
+    parser.add_argument("--notify-deployed", action="store_true", help="Send Discord webhook for the pending deployed version recorded by --defer-notify")
     args = parser.parse_args()
 
     ensure_storage()
+    if args.notify_deployed:
+        state = _load_json_safe(DEPLOY_STATE_FILE) or {}
+        ver = state.get("version") or ((_load_json_safe(VERSION_FILE) or {}).get("version"))
+        if state.get("deployed") and not state.get("notified") and ver:
+            if send_deployed_webhook(str(ver)):
+                state["notified"] = True
+                _write_json_atomic(DEPLOY_STATE_FILE, state)
+        else:
+            print("No unnotified deployment pending.")
+        return
+
     if args.build_extension:
-        ext_dir = _build_extension_from_latest_cache()
+        ext_dir = _build_extension_from_latest_cache(skip_runtime=args.skip_runtime)
         print(f"Done: {ext_dir}")
         return
 
+    auto_git_push = args.git_push or (os.environ.get("XENO_AUTO_GIT_PUSH", "").strip() in ("1", "true", "yes"))
+
     print(f"Mope.io Engine Tracker started. Data: {STORAGE_DIR.resolve()}")
-    print("Polls mope.io, saves original.js + chunks + xeno-patched mope_full.js + extension folder.")
+    print("Polls mope.io, saves original.js + chunks + xeno-patched mope_full.js + GitHub extension folder.")
     if not args.once:
         print(f"Polling interval: {CHECK_INTERVAL_SECONDS // 60} min. Ctrl+C to exit.\n")
 
     while True:
         try:
-            result = check_once()
+            result = check_once(
+                defer_notify=args.defer_notify,
+                git_push=auto_git_push,
+                skip_runtime=args.skip_runtime,
+            )
             ts = result["checked_at"]
             print(
                 f"[{ts}] found {len(result['found_urls'])} asset(s), "

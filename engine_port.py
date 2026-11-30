@@ -13,15 +13,15 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 BASE_DIR = Path(__file__).parent
-ASSETS_DIR = BASE_DIR / "xeno_port"
+ASSETS_DIR = (BASE_DIR / "xeno_port") if (BASE_DIR / "xeno_port").is_dir() else BASE_DIR
 AST_DETECT_SCRIPT = ASSETS_DIR / "ast_detect.mjs"
 
 MOD_START_MARKER = "/* __XENO_MOD_START__ */"
 MOD_END_MARKER = "/* __XENO_MOD_END__ */"
 PRE_ADBLOCK_START_MARKER = "/* __XENO_PRE_ADBLOCK_START__ */"
 PRE_ADBLOCK_END_MARKER = "/* __XENO_PRE_ADBLOCK_END__ */"
-XENO_MOD_VERSION = "8.1"
-XENO_BUILD_TAG = "XENO_8_1_LATEST"
+XENO_MOD_VERSION = os.environ.get("XENO_MOD_VERSION", "8.2").strip() or "8.2"
+XENO_BUILD_TAG = f"XENO_{XENO_MOD_VERSION.replace('.', '_')}_LATEST"
 
 XENO_MENU_LOGO_URI = "data:image/png;base64," + base64.b64encode(
     (ASSETS_DIR / "menu_logo.png").read_bytes()
@@ -1917,6 +1917,7 @@ def inject(
     extra_chunks: list[str] | None = None,
     strict_anchors: bool = False,
     quiet_report: bool = False,
+    mod_version: str | None = None,
 ) -> str:
     if not quiet_report:
         print("=== AUTO-DETECT REPORT ===")
@@ -2107,10 +2108,11 @@ def inject(
         f"entTypes:{_ref(sp['entityTypeEnum'])},foodEnum:{_ref(sp['foodEnum'])},abilEnum:{_ref(sp['abilEnum'])},screenState:{_ref(sp.get('screenState'))},xpGainCls:{_ref(sp.get('xpGainCls'))}}}"
     )
 
+    effective_version = (mod_version or XENO_MOD_VERSION).strip() or XENO_MOD_VERSION
     mod_body = (
         XENO_MOD_BODY
         .replace("__XENO_PRE_ADBLOCK__", _XENO_ADBLOCK_PREINIT_JS)
-        .replace("__XENO_VERSION__", XENO_MOD_VERSION)
+        .replace("__XENO_VERSION__", effective_version)
         .replace("__XENO_MENU_LOGO_URI__", XENO_MENU_LOGO_URI)
         .replace("__XENO_GUI_CSS__", json.dumps(_XENO_GUI_CSS))
         .replace("__XENO_GUI_HTML__", json.dumps(_XENO_GUI_HTML))
@@ -2253,6 +2255,7 @@ def main():
     ap.add_argument("--allow-missing", action="store_true", help="continue writing output even if core/strict anchors are missing")
     ap.add_argument("--quiet-report", action="store_true", help="suppress verbose console AUTO-DETECT REPORT block (still writes --json-report)")
     ap.add_argument("--json-report", help="write structured detection and validation report as JSON")
+    ap.add_argument("--version", default=XENO_MOD_VERSION, help="Xeno modpack version string to embed in output")
     ap.add_argument("--corpus", help="run offline regression suite over <dir>/*/original.js and exit")
     args = ap.parse_args()
 
@@ -2273,6 +2276,7 @@ def main():
             extra_chunks=extra_chunks,
             strict_anchors=args.strict_anchors,
             quiet_report=args.quiet_report,
+            mod_version=args.version,
         )
     except RuntimeError as exc:
         report["error"] = str(exc)

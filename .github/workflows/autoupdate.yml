@@ -1,0 +1,58 @@
+name: Xeno Modpack Auto-Updater
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  autoupdate:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: xeno-autoupdate
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check Mope.io and build latest patched client
+        run: python engine_tracker.py --once --skip-runtime --defer-notify
+
+      - name: Commit and push deployed client to GitHub
+        id: git_push
+        run: |
+          git config user.name "xeno-autoupdater[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f mope_full.js version.json extension/
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            NEW_VER=$(python -c "import json; print(json.load(open('version.json'))['version'])")
+            git commit -m "chore: deploy Xeno Modpack ${NEW_VER}"
+            git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify Discord webhook
+        if: steps.git_push.outputs.changed == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python engine_tracker.py --notify-deployed
