@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Xeno Modpack",
-  "version": "8.5",
+  "version": "8.6",
   "description": "Xeno Modpack",
   "icons": {
     "16": "icon.png",
@@ -10,7 +10,7 @@
     "128": "icon.png"
   },
   "action": {
-    "default_title": "Xeno Modpack 8.5",
+    "default_title": "Xeno Modpack 8.6",
     "default_icon": "icon.png"
   },
   "permissions": [
