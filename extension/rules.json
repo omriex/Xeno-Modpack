@@ -1,0 +1,34 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/loader.js"
+      }
+    },
+    "condition": {
+      "regexFilter": "^https://(?:www\\.|v2\\.|beta-us\\.)?mope\\.io/(?:c/)?index-[^/?#]+\\.js(?:\\?.*)?$",
+      "resourceTypes": [
+        "script"
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 2,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/loader.js"
+      }
+    },
+    "condition": {
+      "urlFilter": "||mope.io/c/DVpe_pLQ.js",
+      "resourceTypes": [
+        "script"
+      ]
+    }
+  }
+]

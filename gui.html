@@ -1,0 +1,442 @@
+<div id="intro-bg">
+    <div id="intro-stage">
+        <div id="intro-emblem">
+            <div id="intro-frame"><i></i><i></i><i></i><i></i></div>
+            <div id="intro-logo-wrap"><img id="intro-logo" alt="XENO"><div id="intro-sheen"></div></div>
+        </div>
+        <div id="intro-wordmark">
+            <div id="intro-text">XENO</div>
+            <div id="intro-sub">MODPACK</div>
+        </div>
+        <div id="intro-loader">
+            <div id="intro-bar-track"><div id="intro-bar-fill"></div><div id="intro-bar-glint"></div></div>
+            <div id="intro-meta"><span id="intro-status">INITIALIZING</span><span id="intro-pct">0%</span></div>
+        </div>
+    </div>
+</div>
+
+<div id="open-fab" class="hidden">
+    <svg viewBox="0 0 24 24">
+        <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
+    </svg>
+</div>
+<div class="xeno-wrapper hidden" id="xeno-gui">
+    <div class="global-header">
+        <div class="brand-title">XENO</div>
+        <div class="mono-dropdown mobile-nav">
+            <div class="dropdown-head">
+                <span>General</span>
+                <span>▼</span>
+            </div>
+            <div class="dropdown-list">
+                <div class="dropdown-item nav-item" data-target="general">General</div>
+                <div class="dropdown-item nav-item" data-target="graphics">Graphics</div>
+                <div class="dropdown-item nav-item" data-target="movement">Movement</div>
+                <div class="dropdown-item nav-item" data-target="misc">Misc</div>
+                <div class="dropdown-item nav-item" data-target="keybinds">Keybinds</div>
+                <div class="dropdown-item nav-item" data-target="config">Config</div>
+            </div>
+        </div>
+        <div class="close-btn" id="close-btn">
+            <svg viewBox="0 0 24 24">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+        </div>
+    </div>
+    <svg class="xeno-watermark" viewBox="0 0 24 24">
+        <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" fill="#0c0c0c"/>
+    </svg>
+    
+    <div class="sidebar">
+        <div class="nav-btn active" data-target="general">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span class="nav-text">General</span>
+            </div>
+            <span class="nav-key">[1]</span>
+        </div>
+        <div class="nav-btn" data-target="graphics">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span class="nav-text">Graphics</span>
+            </div>
+            <span class="nav-key">[2]</span>
+        </div>
+        <div class="nav-btn" data-target="movement">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span class="nav-text">Movement</span>
+            </div>
+            <span class="nav-key">[3]</span>
+        </div>
+        <div class="nav-btn" data-target="misc">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                <span class="nav-text">Misc</span>
+            </div>
+            <span class="nav-key">[4]</span>
+        </div>
+        <div class="nav-btn" data-target="keybinds">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <span class="nav-text">Keybinds</span>
+            </div>
+            <span class="nav-key">[5]</span>
+        </div>
+        <div class="nav-btn" data-target="config">
+            <div class="nav-left">
+                <svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                <span class="nav-text">Config</span>
+            </div>
+            <span class="nav-key">[6]</span>
+        </div>
+    </div>
+    <div class="content-area">
+        <div id="general" class="view-pane active">
+            <div class="header"><h1>General</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Custom Zoom</span>
+                        <span class="desc">Zoom farther out or in past the normal limit</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-zoom"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Zoom Level</span>
+                        <span class="desc">FOV zoom multiplier (0.5x to 3.0x)</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-slider-wrapper" data-min="0.5" data-max="3.0" data-step="0.1" id="xeno-slider-zoom">
+                            <div class="slider-data">
+                                <span>Multiplier</span>
+                                <div class="val-input-group">
+                                    <input type="number" class="slider-input" value="1.5" step="0.1">
+                                    <span>x</span>
+                                </div>
+                            </div>
+                            <div class="slider-track">
+                                <div class="slider-fill"></div>
+                                <div class="slider-knob"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Show Wins</span>
+                        <span class="desc">Show 1v1 win counts under player names outside arenas</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-showwins"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Show Opponent Resource Bar</span>
+                        <span class="desc">Show an estimated water/lava/energy bar under your 1v1 opponent's HP bar</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-oppresbar"><div class="knob"></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="graphics" class="view-pane">
+            <div class="header"><h1>Visual Overrides</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box" id="xeno-box-skinchanger">
+                    <div class="setting-info">
+                        <span class="title">Skin Changer</span>
+                        <span class="desc" id="xeno-desc-skinchanger">Equip any skin on your current animal (client-side)</span>
+                    </div>
+                    <div class="setting-controls full">
+                        <div class="mono-dropdown" id="xeno-dropdown-skin">
+                            <div class="dropdown-head">
+                                <span>Default</span>
+                                <span>▼</span>
+                            </div>
+                            <div class="dropdown-list">
+                                <div class="dropdown-item" data-skin="">Default</div>
+                            </div>
+                        </div>
+                        <div class="mono-toggle" id="xeno-toggle-skinchanger"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">All Dragons</span>
+                        <span class="desc">Turn every animal sprite into the classic dragon</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-alldragons"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Performance Mode</span>
+                        <span class="desc">Disable lightning, bubbles, terrain details, and name shadows for higher FPS</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-perf"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Hide World</span>
+                        <span class="desc">Hide map terrain and fill the background with your picked color</span>
+                    </div>
+                    <div class="setting-controls full">
+                        <input type="color" class="color-picker" value="#000000" id="xeno-color-hideworld">
+                        <div class="mono-toggle" id="xeno-toggle-hideworld"><div class="knob"></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="movement" class="view-pane">
+            <div class="header"><h1>Movement</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Turn Speed</span>
+                        <span class="desc">Override how fast your animal turns and pick a turn curve</span>
+                    </div>
+                    <div class="setting-controls full">
+                        <div class="mono-dropdown" id="xeno-dropdown-turnstyle">
+                            <div class="dropdown-head">
+                                <span>Linear (Default)</span>
+                                <span>▼</span>
+                            </div>
+                            <div class="dropdown-list">
+                                <div class="dropdown-item" data-style="linear">Linear (Default)</div>
+                                <div class="dropdown-item" data-style="ease-out">Ease Out</div>
+                                <div class="dropdown-item" data-style="ease-in">Ease In</div>
+                                <div class="dropdown-item" data-style="instant">Instant</div>
+                            </div>
+                        </div>
+                        <div class="mono-toggle" id="xeno-toggle-turnspeed"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Turnspeed Intensity</span>
+                        <span class="desc">How fast your animal turns (degrees/sec)</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-slider-wrapper" data-min="0" data-max="540" data-step="1" id="xeno-slider-turnspeed">
+                            <div class="slider-data">
+                                <span>Intensity</span>
+                                <div class="val-input-group">
+                                    <input type="number" class="slider-input" value="120" step="1">
+                                </div>
+                            </div>
+                            <div class="slider-track">
+                                <div class="slider-fill"></div>
+                                <div class="slider-knob"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="misc" class="view-pane">
+            <div class="header"><h1>Misc</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Outbound Translation</span>
+                        <span class="desc">Auto-translate your chat messages before sending</span>
+                    </div>
+                    <div class="setting-controls full">
+                        <div class="mono-dropdown" id="xeno-dropdown-outbound">
+                            <div class="dropdown-head">
+                                <span>🇺🇸 English (EN)</span>
+                                <span>▼</span>
+                            </div>
+                            <div class="dropdown-list">
+                                <div class="dropdown-item">🇺🇸 English (EN)</div>
+                                <div class="dropdown-item">🇷🇺 Russian (RU)</div>
+                                <div class="dropdown-item">🇹🇷 Turkish (TR)</div>
+                                <div class="dropdown-item">🇸🇦 Arabic (AR)</div>
+                                <div class="dropdown-item">🇩🇪 German (DE)</div>
+                                <div class="dropdown-item">🇫🇷 French (FR)</div>
+                                <div class="dropdown-item">🇪🇸 Spanish (ES)</div>
+                            </div>
+                        </div>
+                        <div class="mono-toggle" id="xeno-toggle-outbound"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Inbound Translation</span>
+                        <span class="desc">Auto-translate incoming chat from other players</span>
+                    </div>
+                    <div class="setting-controls full">
+                        <div class="mono-dropdown" id="xeno-dropdown-inbound">
+                            <div class="dropdown-head">
+                                <span>🇺🇸 English (EN)</span>
+                                <span>▼</span>
+                            </div>
+                            <div class="dropdown-list">
+                                <div class="dropdown-item">🇺🇸 English (EN)</div>
+                                <div class="dropdown-item">🇷🇺 Russian (RU)</div>
+                                <div class="dropdown-item">🇹🇷 Turkish (TR)</div>
+                                <div class="dropdown-item">🇸🇦 Arabic (AR)</div>
+                                <div class="dropdown-item">🇩🇪 German (DE)</div>
+                                <div class="dropdown-item">🇫🇷 French (FR)</div>
+                                <div class="dropdown-item">🇪🇸 Spanish (ES)</div>
+                            </div>
+                        </div>
+                        <div class="mono-toggle" id="xeno-toggle-inbound"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Show Hole Animals</span>
+                        <span class="desc">See animals hiding inside holes</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-showholeanimals"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Show Underwater Animals</span>
+                        <span class="desc">See animals diving underwater</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-showunderwateranimals"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Top 1 Dot</span>
+                        <span class="desc">Show #1 player as a big gold dot on your minimap</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-top1dot"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Turn w/ MLock</span>
+                        <span class="desc">Keep aiming and turning while movement lock is on</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-turnwithmlock"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Anti-Kick</span>
+                        <span class="desc">Send a tiny keep-alive aim update every 45s to help stop AFK kicks</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-antikick"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">Main Menu [M]</span>
+                        <span class="desc">Press M to open/close the main menu in-game, or hide it before spawning</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-hidemenu"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">V1 Assets</span>
+                        <span class="desc">Use classic Season 1 sprites for coconut, seaweed, kelp, arctic nut, conch, lilypad, raspberry, starfish, and watermelon</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-v1assets"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info">
+                        <span class="title">V1 UI</span>
+                        <span class="desc">Use classic Season 1 styling for the in-game HUD</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-v1ui"><div class="knob"></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="keybinds" class="view-pane">
+            <div class="header"><h1>System Binds</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Hide Panel</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-hidepanel" data-bind="keyHidePanel">[ H ]</div></div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Toggle Zoom</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-zoom" data-bind="keyZoom">[ Z ]</div></div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Toggle Turn Speed</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-turnspeed" data-bind="keyTurnSpeed">[ T ]</div></div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Toggle Hide World</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-hideworld" data-bind="keyHideWorld">[ J ]</div></div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Toggle All Dragons</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-alldragons" data-bind="keyAllDragons">[ K ]</div></div>
+                </div>
+                <div class="setting-box">
+                    <div class="setting-info"><span class="title">Toggle Performance Mode</span></div>
+                    <div class="setting-controls"><div class="action-btn keybind-btn" id="xeno-bind-perfmode" data-bind="keyPerfMode">[ P ]</div></div>
+                </div>
+            </div>
+        </div>
+        <div id="config" class="view-pane">
+            <div class="header"><h1>Configuration</h1></div>
+            <div class="settings-grid">
+                <div class="setting-box" style="grid-column: 1 / -1;">
+                    <div class="setting-info">
+                        <span class="title">Language</span>
+                        <span class="desc">Menu language</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-dropdown" id="xeno-dropdown-lang">
+                            <div class="dropdown-head">
+                                <span>🇺🇸 English (EN)</span>
+                                <span>▼</span>
+                            </div>
+                            <div class="dropdown-list">
+                                <div class="dropdown-item">🇺🇸 English (EN)</div>
+                                <div class="dropdown-item">🇷🇺 Russian (RU)</div>
+                                <div class="dropdown-item">🇹🇷 Turkish (TR)</div>
+                                <div class="dropdown-item">🇸🇦 Arabic (AR)</div>
+                                <div class="dropdown-item">🇩🇪 German (DE)</div>
+                                <div class="dropdown-item">🇫🇷 French (FR)</div>
+                                <div class="dropdown-item">🇪🇸 Spanish (ES)</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="setting-box" id="xeno-box-hideopenbtn" style="grid-column: 1 / -1;">
+                    <div class="setting-info">
+                        <span class="title">Hide Watermark Button</span>
+                        <span class="desc">Hide the floating X button in the corner when the panel is closed</span>
+                    </div>
+                    <div class="setting-controls">
+                        <div class="mono-toggle" id="xeno-toggle-hideopenbtn"><div class="knob"></div></div>
+                    </div>
+                </div>
+                <div class="action-row">
+                    <div class="action-btn" id="xeno-btn-save">Save Configuration</div>
+                    <div class="action-btn danger" id="xeno-btn-reset">Reset Defaults</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
