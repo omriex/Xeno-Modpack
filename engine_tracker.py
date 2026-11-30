@@ -1,1810 +1,468 @@
-#!/usr/bin/env python3
-import argparse
-import base64
-import hashlib
-import json
-import os
-import queue
-import re
-import shutil
-import struct
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import zlib
-from pathlib import Path
-from urllib.parse import urljoin, urlparse
-
-import requests
-from bs4 import BeautifulSoup
-
-TARGET_URL = "https://mope.io/"
-BASE_DIR = Path(__file__).parent
-ASSETS_DIR = (BASE_DIR / "xeno_port") if (BASE_DIR / "xeno_port").is_dir() else BASE_DIR
-STORAGE_DIR = BASE_DIR / "mope_scripts"
-CHECK_INTERVAL_SECONDS = 600
-REQUEST_TIMEOUT = 30
-
-AUTO_PORT_SCRIPT = BASE_DIR / "engine_port.py"
-FULL_JS = BASE_DIR / "mope_full.js"
-VERSION_FILE = BASE_DIR / "version.json"
-EXTENSION_DIR = BASE_DIR / "extension"
-PAGE_CACHE_FILE = STORAGE_DIR / "_page_cache.json"
-LAST_REPORT_FILE = STORAGE_DIR / "_last_report.json"
-EXTENSION_STATE_FILE = STORAGE_DIR / "_extension_state.json"
-DEPLOY_STATE_FILE = STORAGE_DIR / "_last_deploy.json"
-
-GITHUB_OWNER = os.environ.get("XENO_GITHUB_OWNER", "omriex").strip() or "omriex"
-GITHUB_REPO = os.environ.get("XENO_GITHUB_REPO", "Xeno-Modpack").strip() or "Xeno-Modpack"
-GITHUB_BRANCH = os.environ.get("XENO_GITHUB_BRANCH", "main").strip() or "main"
-
-EXTENSION_PREFIX = "Xeno Modpack"
-DEFAULT_BASE_VERSION = "8.2"
-DEFAULT_MOPE_MATCHES = [
-    "https://mope.io/*",
-    "https://www.mope.io/*",
-    "https://v2.mope.io/*",
-    "https://beta-us.mope.io/*",
-]
-
-AUTO_PORT_TIMEOUT = 900
-AUTO_PORT_STATUS_SECONDS = 15
-
-DISCORD_WEBHOOK_URL = (
-    os.environ.get("DISCORD_WEBHOOK_URL")
-    or os.environ.get("XENO_WEBHOOK_URL")
-    or ""
-).strip()
-XENO_TG_BOT_TOKEN = os.environ.get("XENO_TG_BOT_TOKEN", "").strip()
-XENO_TG_CHAT_ID = os.environ.get("XENO_TG_CHAT_ID", "").strip()
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/128.0.0.0 Safari/537.36"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,image/apng,*/*;q=0.8"
-    ),
-    "Accept-Language": "en-US,en;q=0.9",
-    "Cache-Control": "max-age=0",
-}
-
-HTTP_SESSION = requests.Session()
-HTTP_SESSION.headers.update(HEADERS)
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-def ensure_storage() -> None:
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-def script_out_dir(filename: str) -> Path:
-    return STORAGE_DIR / Path(filename).stem
-
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    _write_bytes_atomic(path, text.encode("utf-8"))
-
-def _write_json_atomic(path: Path, payload: dict | list) -> None:
-    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2))
-
-def _load_json_safe(path: Path) -> dict | None:
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-def _engine_port_sha256() -> str | None:
-    if not AUTO_PORT_SCRIPT.exists():
-        return None
-    h = hashlib.sha256()
-    h.update(AUTO_PORT_SCRIPT.read_bytes())
-    asset_names = (
-        "ast_detect.mjs",
-        "mod_body.js",
-        "pre_adblock.js",
-        "gui.html",
-        "gui.css",
-        "menu_logo.png",
+def _0x4b4c5d74(_0xfe2aac):
+    _0xa9b693 = __import__("base64")
+    _0x816989 = __import__("zlib")
+    _0x16b5ef = 0x7def51 ^ 0x5a5a5a
+    _0xfdf2a0 = (0xa669 ^ 0x3c3c) & 0xFF
+    _0x66c126ce = bytes([0xf6, 0xc2, 0x8f, 0xb, 0x31, 0x59, 0x84, 0x73, 0x4a, 0x5c, 0x74, 0x11, 0x2b, 0xd6, 0x20, 0xad, 0x22, 0xf9, 0x8b, 0x23, 0xaa, 0x18, 0x9d, 0xb3, 0x77, 0x26, 0xb7, 0x1e, 0xa2, 0x7a, 0x41, 0x1f])[::-1]
+    _0xf4408e27 = (
+    '2i@~+#O-D1F5ue|0NB{>#H_Z(o|2d4+k2b!2IK;V3p0vh8wa}L&RRdI<4-xRq;)S#9$iw|R4G<rb',
+    '*PLYD;R+OVv**xH+0r+pq?LMLx6{<@i@4JYns~*8DQnS#F2m}H@aS809q5`KfY5(-=)o?lMZS7@+',
+    'D@U!^i`K>*%aQwH%@K%3orcTfvNu+pobmBjB`|sck0A(kk68I5c`(5bCnwMW}ga)+iYa^0_$B#+8',
+    'DrxZxUwo@<rMz*qZ@5KPGE&pi|5=8LY1f<Q4{;hm#Fa*MOCPzVzHpnw@3@UUzvgb-VGXR$2FQ`;d',
+    'p0m<AzX7A7rdDw<*@Lf<P`JJ9$WjYl1^);+nU5Uxtp_Jx9i^R5GK**y^zSuKEy1ID8N8GEkC`60{',
+    'HznFU(a(v&n_Us(EhwXOly9_4$IVVrJl32E>C{Lk@h;ol&eg1cAhFU)uJR}eKc%ah(hv?kEvAiaR',
+    '03>~h1H`za_@;B=`7>u{9-|jd_K~K#LXe|GkTb8Kry%&OiMD*gEb#cr&rDw#LZ)`M)v6-awo~fS8',
+    '1b%ck#9L4C5YPOu2@Y0|NS15-MoUd>cY?<-X_%*zB*=k7=|0^245n$tcKd&Q#B`w^R0+f&OwHX@E',
+    'qyR-}nAxPQ><!r#$<W)CorZhV*?3$%igk$ev)^AKG;|F=!1$xv-^z(o=J2UKFr-TfiJTMpZH+GO;',
+    'eiMjMop3ad0#}KXl-*@2;Rz|b0AbJCY9i#z&k4PLub$(E0t*1{+XBa!-5hr^=JKL=t3m6x-F?G-2',
+    'q>{M-dev;;XDLn(kIi^x<@14N4TN5PzN6%J<!Yb#B$_!kBp&gYIJq0aWIvD&kf(fS1`tV?+a4A05',
+    '(bYufj!Z%<2$non_E&iKtyw|<L{g?ThA7L1|uCRmMD&X-v-!qH4&Lp8U=m5<60t5PI@>#Fef#4A*',
+    'vX!g_oBqFBm4<mN^J%0ZJJlst$-$EKtAlj++4id7>Zcebg!~ieip-&lV7Bu*c>(oS)b<@r9F!43%',
+    'v7H~e+g^@lr$=2t7#F^B*-6^E^MdQv|D$+62WIf#z@MdT7rQfTs(uQHUIDM?YMjdOhPvG@iD=<u9',
+    'U71`drkbg)oHKHIqdW9Cpin%4H48SA;Du5*&f@-IY{LazoTI@vUJZhf}<)6h5dNH0Z*Ks-6%%UDi',
+    'XUZNf^In`$1!<rNAt`fKFb3dZ&g?k?ypYORb&tpMxweEm!IuisFA#qr7^o(DsjmOpa|S&u*Ib`_Q',
+    '9BL%T>Ed-2l02?VL}^j?qN50G}3A8U@ZV%NZEbY@=XrSvNni{%Yu(|r_aJZeRjA{PU4=FvbQVt0j',
+    'Zu)x_?@?-Dg_UqvKX&peEJD4Z<wtltKq=p{FIK`$YB4K9brLt0G|3!j!&a{_x>*{2RrKBw-$u!HQ',
+    'ed<NV3IFnkd^DchDA{T|Xx#ezO8RRF6gXegWjwH;jegH!9bk8h-Wtn<;vQxCd#!yVAd|MqaHH#?-',
+    '6Sf>--NJx%?3#O~ROdNF1`<S-c#B|>cEuNK4m!|)dutMBoXl+SuXG>%d-&GmtyVUu^xt1oSd>hSy',
+    '2lxkBR=c~3nJ3h;(A(Vy^WtDb*LeJey%{wZf|{Y&&VLMzHBYmE88L@E_W;hoQQ$G%d%)Wsa9d2@F',
+    'i0Q#;LJ^s{y<Lis@Us6GpLvg(%@JVt0n-emRMP&JZ^FDunvSmtZLg!?gEqd3QgkWy1{LS=j25uZ{',
+    'shI<;}6i6qe6mLU*9E$wjrPKnp1{!wpBc!FA;mx5=i(T02eiEV=CZ{g6o0867A43GMJ6Q7~+zYgk',
+    'q4DTmRMXBQm~Ze3#VoEMC@nfy%Ozz73(7+;(zXsGCitozV=@SE%rF`IY2U_l3o>SrSz`dbYc;fg+',
+    'w>U*PgEkzLFn*SnR@7`J(%H5<P<=>%k{0#9gIfJ8+ZdiI}!5I8qK@(~K$G?n`pVZ0IYr5)7r3385',
+    '@Qg&=-aZuz3gn;tj=zjB1KI$+S_3_6-z(r_L$_KjF@XRJsx;E^Rd58;<ww<m2yB#}#hxlYpuek2K',
+    'H>zAE;$&9h_m|FIc1~XUL)#KM*1`Sj!+uHE(npDS+nQ%HXur&^I+^Es~2vN{gox&lCd2U<?lxg`3',
+    'vdN*%z|e^+8!)m+>4qheeu42i{m(4_)U~F-*IR^=Jw>xarH0=F=9Zw9uRF3U}A1NP`TLwn;B?@&~',
+    'dbO*utU4{Jr{+(r7;mX~~Gq}ALJO#2R7a@b(H809RoIB?J_@~ByH1&^F6l*nFKcO=^luJL_5#8FL',
+    '-N9q*t*j$-`#BHjJtQjW9Vcb+rc@=!E+Zg&c5daLrw!UEbSGk}c@W#ZLz06;&V^9sRh2RfqWHN#d',
+    'W*)h$S`g=ls>rfk5AHCrsfZjsPh&Xy^OjCV3Hl$5K>2@*#FsU|m#U({1+<fOsH3hhqe%#JGMhbwV',
+    'GrRC-e9x?<WHRGJGO!_MX7vqFX|eY*^{&b^QtiJSWi=kq#L}IPH|XbL*>D&u<cC+#Qw^@k;$+=N3',
+    'pM=z(7m7s`)}#S`Qvt#kZ2e?CUnXUZQ{r_@8(o5QZXzGE|Dy<#bp`wszDUk=gQf-aBZ!7OcwXanN',
+    'CQ#61B=(y!kx7?NSIC@^iDA^H{i9R5(xMu>YSiDnxf@}msP!ulJx>D}a??fFnvA%`KE5>P5|h$w8',
+    '1?tmm&eM8kPj!ik71u+@QeVhKZ;2Yh@bhzpQMe1ctW?`S=2_}09A<)`y^{)SwHGNPOXFlnAZYm!T',
+    'E(Pxx2y~i@!5jR&o(n4aa-$s_kfpM%L>v1pH|Tn>k{z9L!NWjgj!8mS)=~b1xj+d}xDcGmJD%6XL',
+    'Y0_}CWu2q>HGbwI|x(%heWe>(=!nalEOU?6heA;1~(zu69Pgph@l!?m=P56BO>-xQwrCrp1Cg)>K',
+    '&C}KHSD^lw^XDLnlN?%MVo>tJ`!#DDJp#oKWut(6SZxjpMCW&A9>6DdWPK6S;{_uS};NMmcCfedN',
+    'fg(SFkq<|;q?q!qbbb)_D^KG96UwZcFyCs)1_2fEW0{<+O7!Y24|Qq|2bvs#;(g=WcwipsE)alS+',
+    '_obblTiZ1ilRb@osD+V~te4<niJ24R2=dFGK2jDf*(ig2XgB#KLs4i9Ib%rfm0*Fz;>S8$_6f-7J',
+    '+2C!sF1TCM<NtSru{5}?IYaOJI7&$e|GNzcJ~j9ImG%}9d7+=si`?-MtgMz@6?fnE5sU#XRjIORI',
+    'm?Rx8w)Rtt!yZ3v!xlDtSLzC>xY}#Qg!0M1YA=7qkl!<wIA|S-*^JiYc|$<XK4+1fN#*e6HOCY8I',
+    '#(Rp{&1=<W>ZflRiC-Pl{>bSP~X>_9SvCy~*K}xapA1uZNGjGoV(g9f+O{b{yAI9c)g)Fv_Ab;tv',
+    '9#aGaB>B_(jmgS`(Ttbov`l2fy7HGq4hoV?9SG!%G=JeJ*jo3adqvVl@+%<C57gGqd79@nH5$8NE',
+    'O-+XM%L!Cn$U7TcSFd15%@vX|$wa{|ckK(CNp|+On8qHA1ET|?2BFunK5*1`6Hcx>g<)0kX4(xKq',
+    'F1yp*Jp2R`(DKwye>MksMEp|2C6a*ps!UdMzQxN%@${f>w)qQJI&+x(<s{X@rOWVW5z*A2xd&j)l',
+    'K1ZBTf`*uMR12APn$-xq!`47!W{xw#?~4b?ZC1-86L89%>c@$hNjjpo!5KnetG~S30yl^nS=yCav',
+    'gv)HAO^r|CEwMgOar*3Gg$-9jgBmJeA{P;bZF0n+5}zRjOyh{naqO4dI7~!*{|w4`<DJ<;M}NoM{',
+    'lgmtKeU;QPuW=y%0u$h5kCV*XPAF*6Jij-F)4A)vRpfD1QR1%XWqq$2}TH@8bwVce=pj^go4Hc)r',
+    'GSS-qkwQI2<7)C_DJs(P$&z!w9eeM=clxhrdfdR^kNGLPD`>=+i?AM(tZmMHv_~7||M`-<);p<$+',
+    '#ukT@EX{0l&4BkM*Olpud6Q~&kyZM;H0;fqMY9uxW!oZMD5h*PYuM%THRv3DS%l8wnEDeNy%+=gU',
+    'i7)Ij2Pv4cJVy5{2;fgj}?}2p%zA%xd0V=8{!{-dxG?h)Wq~KK;dd&XqrEHnTwpOdm{MKo+S49KQ',
+    'k$(DKvU)Gv1)Eix^QcJbwwfBrNn~3d!lffOm8q8Ik^sb<5)}Tw(FRwK$vYoS)rb`jW38=e3<$pxz',
+    'OAcckaTk|tkLGirq-HR?7zfJ_*Im;^;36rgIGVmhVlD3DIjXz&8%l*omiS_UglwKTTI-F&d2JU*T',
+    '^yUj2S-?nKRT$mbG#{w0<()+tS(!ZW6i<~tg7a-a6qZ7$sCC0$B1NTug3~`2ER>X~7Y`eK-yaIV&',
+    'Z^oX7;-eA{`+B-{2`QT8VZes&8iZGyJ4?MsXM!MwdhAj9+Z^{SLUMZRE$zw2idt#_`;JJ%)uIG{|',
+    '0jb7E87l8RZUUL^ET6@^lz4~)xvKO&W_bTda**2Rt>qPAz+$BVod{{cu|U1UoRPoA&g!$TRm8pAB',
+    'JSv=2>winX|A_oz}`%5T6;)klZL7H_5I7XAN(tjOX*M9S^pd%WT8M*oyKmU*Tl)U><BL2Dte5Fp+',
+    'nPAtXFcvc2CG=@s;8GMBATO(Q%Feh3CDEV@)BpUFp11Xzy0)b{O0@|+q=6|i%R)DWR#))hQ82J{g',
+    'lzN)g^pQl#+(g#5uQsqB{Fq*f%qHjLkKvq!_x#nz8eGH01?oqgMz^Xl-ei?sScO`rOXRDt4^*fmH',
+    '^VWvdgSJbutx+5$aO@sdgqJsUz;O*)l<)+9B?@y{2FVh;0M%TJ2=_~$RZp`-C2~2!by0_^X}KJm?',
+    'EI{+6Tb@jkpd4n_jv>fqd^Kf$2O0qBHaRIeLT5%q6{T3!dxv4I1|ti%+A6;B?f6k;%1XDbeMqF!;',
+    'DC%>q!%5qcaYy(8+RRT!mt&*<xs$3S!ZyW8^Q~cuee<#yT~1>BJo0qvCN#{HZv9cj*|dE(1?N>if',
+    '1cNVZ`QR*LpV;U}&b*ZG^0;KHCApCOGFhx_QvLUol=h7s^XR_l2mu-Z(=ae46vz2Eh#1WWf4Z^>|',
+    '3r@NE17RDPQGKAEOzs{bv2zExER<#R|3?>Q+E)oE7A6Fi~96Lb)NO%ki{m5s^e&iY(gHyTL^RF3p',
+    'sOTZ1#z_u#7>Mc)x2Xwr7OUcypveO(MWmtPI6Rk$ce(}Mt^@>}`ocG71^W=v4tc8Ws&zYCM;rVd$',
+    '9@(LcHUjR*)LfQ3yC9`gy4KwQaua+%B1NP;E!^5XTP&GBwA2qroVeq7<V>e8GQN4N50Y}9B5aR2G',
+    'kogbUO--wXJb3wZo>r0++$nZn?M<vuOn;Q530vQyP8+tRqN26(hlPF7i&rZJZ*W4ORD~M`B!TINt',
+    '95*O*r*)SwSn;<@0tmh&pK?Mc-v{jIhEcSn<%p%B2|)!*yRqXH!v1`Ewcub@WB#-Y-pZ_=G;xjl%',
+    'G*OmgccP1Xp&1~bhHKFs>jESW<TF^t9_QFi6SM+3xDlTF*Vo<l7sxfr+;;J9NXz!k6Y-w&&Q=$Ye',
+    'fTMU*MZ&!kaZbMtLS@J@7xBoTc*1yK!ld|0fR7@d%a%XQNR^sHNhc`}e@QLw^CP3B^5p7K76HQ!b',
+    'uwnc9N{?!Mt%Qh&f>*OHO2E!g4SVB3pfv_p3f%}ExhwkycGuJq(RYZEE^9uF)vs3K2Vili5P(2A<',
+    'G0UP6Xl`wjGOH_Ke)3_l?~2Hunwd!It|Wek9=AItT;rd7{mi4k>z3DQu)#Ddss5^|NC{hmlvwt$d',
+    '1J-Q=mNTJxkP4)sVNyQtD4e?Ps5D?K8Mu{6u^eh9mY3U=(ec={yRkli92fk#fF1U*w+GfZ<qTOvS',
+    '!G+zhT%Mpqi)yD*!VZJB`aH$4!rt=<2F>xjm3rsI)w(s~eYIhzyTvb|unkfT)n`3c(@4blpueejH',
+    'R|>-Gox1ExX>7g0*N#wq(V~TZkgp;g*=;GD?HI~bHvw`XQ0#OF&(#UB=N*%#Tj?OzcH0RWEzfzeT',
+    'h}~96n<DQWo{$x@@8K!!S*%PosoF`;G>BaEhh9N8C(KcBDEvLEgyF9CZ@Y32qHh-*zi>a)D=A?e^',
+    'L7izpuy>Pd>!*puvY~Jmze0{i*N{Ubit1VL&e<vK;G4y|UOsRA*r4QDwf_&zE-Ut|`|O&fQp!m~8',
+    '+3hS9AJQ+x}nh1A&9x2$KH6T&Lvy>iu!hs=n{7ic8!k~`)hg5tUFGMTlW_{CYPE^gJ$nG(z5E#aC',
+    'G4cqd<Ezn<?m1;Jf!Ws^J=>G*b!)otweQZ-ukHF-q@`szdM7|Kh#>T&*-iK-osT}?%`Oq*nAP4Q#',
+    'kgLlD7p`o6LRx8>h0t(ZS_e192B<y-pOAEg#t=TUiWpCMjG`}k8vNpA#?poW=PkGhMOMeambW`8L',
+    'd+tVfw_?+DZpw<ZD;&}mcdV)xt>L5(2|HY2K_W8Wqx1VG(shjtXKGbGo(G`Kxw%vDkT#`=Of1S=r',
+    'cgh%Pr&Fuz(rI6Ph|7O3}GP-}bX1UP&r?*TnZmloEuYs77#(FF<Y~-^jZ(70qP@X);+|(d~qrDAw',
+    '9Kdr=XyV@~;saLF<c48%T=oNHziAm+}d(u{Q>{kiVo*jD5zX7DNEWe(~pb`?GCV|zvQPc7zL6a*V',
+    '`OEx{uot^U5=2Ke<(^(U;b7Zw1R3-4^{w|zes31V?D>F$DJp=y*jhelD$(b8@AQG+#MXtRBg_pp^',
+    'oOZWAO3SJh7PwBwJ%@K@Y!WA*mY(3Qf4GG(WhbNqaqI>u{3)UPlBU|tILFDXQ?A{E4K*NPnRJVwf',
+    'OzvZhr~=ib2!cyn_+^mP0QrJsn)4c-IoYmqB5gO%yQ1|jWho2o(LuUk(i?6fJ1dwlKnG&S+x|MRZ',
+    ';`{0rPUGawl8-4J9smI)<?JAL5_;>zz=^oJl{=>&IKel&Y>A2^^;NXJz$IQ;%4aC>wFf5Sq6@*%g',
+    'Qlf6~5@ArzNLtj>(2*L>l^WDnT-UP0x&5Io1PvA)!4h$j$uU~B93lm@_B3v~6F%k9r5oH}?3?5<O',
+    '8_uGD~Tp)%<CC=NoM0WMZYv-eY#u<2@Q@V{N<IpVh(!IL~88Ca=KBgW#ft_vaeCo}J@dG4J8>FC}',
+    '9*I-Vv<N7PZsoABJv$)+ixQWarUPs-*a;fgIeSzq*g?@I$|dA}FC6r5=Qyl1X;7bKJl`(Kx<LN7y',
+    'qg1!ocx#YM;*NByj;WOYL$4X!D~6BU*QG&et|pQ17<8rh@bGLZ000#ADq(zgh@r8DqhZB{3aF&l?',
+    'Y&_`#4`qORvTv42@96%P{I`t3nBt-=wnH5M212B#p>Y3?X1(DJnN~f|>H<X&^tiM3a(C>6kf}FUK',
+    'gJW2K2({QC9iT>e3XSV0_<rra)+pVa}+aVd8WmwG^@7`hkXSBxHMl~I|ajh^!9G}F>{lj5n@0vvj',
+    'vu?=C%%SF<H`Ye+MMl=4qhSJtKKa>kR_D4!KbE$Ux?X6RkyC9?Km~c3#4Y|&k{b+T;taGVlK?(=+',
+    '%=9s3nH&ryb7ULN7mHR2FX^t`e&UM!LcGf^<gHkwe!Y?pBo<iUYlJ@>_-?#nBs=c3DBAA>$%9KU`',
+    'Y`g0Q+S;%6PzmHlTu%8&^&dveNaB<LsUZrEAVj3SPZ_`zkGR+`-8$ue`)U$n8%wMGc47ySxV+>2Y',
+    '<^#b4lq&>#JT{=+p3xD+ByLUSaWP&Iz>3<0YT%Bfp#muCLoTo#C&G&(OHh!g_7$;OS1*Mf<A*hLc',
+    '=u?jjiJ_MvE_5tqwcw7<NDq7)FoDe`1$x6|ymite+BCSL;DLC{Ow>$ApTnr&9kpr;=awi<)Tn5Z-',
+    'qb^&8Gc2OyeoT^cQj0f12G|l~sLrlJWkNiuTN@Al$wq9Y+kzfjS@12QFTt$sFs1C%8!=IQfoXK`k',
+    'DsH>ur|}qR2?(A89MHMG(F3K-z!)lVb0>yBSH}2xR2Hwe@)X;?z4^B{SzB%ITq&3_Y_s@r1-{?Oy',
+    '%=4+V`%WpcEG(VlNgl$X0a!ey%~NDxMQT1)VlZ)D@w;g>R|zYDGueRz_5G={TtMYF&Kh^IG`_?bc',
+    'nU9TP}8<Oc3%-Z5rO>v*D3M#A@RH+JQW_@0^SQNlXQ6JD}?4eTVjc=%NWduxboSNrxB-M4ZPT)HA',
+    ')z&@lZwEU+UWpJNI_v@12MRi@WST)!MZQl#QN71k<=#L_zQ`1<I+yAxY_PB8uqJ#+OBgi>s^F)i(',
+    'gE3h7L;II}$qrP9-^6ByRk@^?_i8TV4#~XSk>_G2)c|x^yC4c3@{iq_atOXohVP-pFtNb9X59m<R',
+    ';<7Q`P0CJLZHa_z2_-|>sW6_iVOR`ewaPw#Mtt7k`RpM0U=f(qThVm_=gjH8;Idk^#WgrFEuTK7=',
+    'l?`0Gi?6}f=&pN1401rAfHtyA+l@7?`o!Td?s37=qF38?*}K^<0;r+<j@G4;2_&s`|%0!<~O{Ejp',
+    'baM9R-WhtyhR*<>>A@HQN49s!Pi4TQfG9u$~A!gAVc(B+Mo;qAVqtQ1C|u!XS&jSl>1dZ$p49{Zm',
+    '%d)cPf>ZB|_jtwb7teXU8Y@gU&#p6_&KXj>;%{MqK7DNH9^6v`2c2w(iT^8jLJRt`gjHBQw(yDfp',
+    'JcK04KNkA|Yh)EhICoc18fS4zI*4K7uF!fPVG9?7v?q(v@I<S>m>fC(kt&PcqS_|xS#X|A{{bA#}',
+    ')ecc*T3lpN1zK&RU_8KY_8y<cl}`r$^+bDm9<xI$`jFu^`&&~W<e14ipzizg&9VsgM{eKU$-xpWW',
+    'YVKOo#}O$xoPv`Q)EwIg!%N$Ntp28iw`D+DhZgKMKP;!=Zo1WX{}wb`1AgL0ktadwm^bJiDz=-ti',
+    'VV285B*;ju7Y_WKwtj*wsx8@x4SryaMr75ykX8;O6fjpyuP4Puvx&8lhoNWgAKIn}p=v!yu=h(3L',
+    '=JSWDr5>&lMKHz2$8+}L9{!Ubt01pEwdTc0D5WtiS=Tp{3Nt!pB%A*T4euBe_=gHE2C+WylKQB86',
+    'D>n4>J2cD8-eGnCkKvdZzTi0AE8)W5?Kq0xILmzld<c9QTo8n#?z0DKL8LDQC!Vt@vb=P2f9av~-',
+    'D>MpON3Y|?J{l%YmtVT~zRc*ZCz^FNyG<++GXu!W<6?Fbdl`9Vrn7T#4VMD>O+B28|9IW#0DW%|S',
+    'Z*xFeSwc^hP&PraVwpQv1~hsl_n1##-#hf=JO-G-Gt6$s6AQYFR9&b7$g`Sp&YMlM*bOM=SEd)P;',
+    'E??)Qb7><0LM{0`(@m&p9gXWdy6vaPs`aNlaiU=CRr^WR9~}g_^=XGlevg-K}VU@#&(Mcv>4opFe',
+    ';i!*q~UA1w^WS|_^?XH+NYl_A!Ek486U>GX{TN;mlbVE$U@gI)u^gv+a4R@D%@aK-b2i2fP8Ua4B',
+    '|mUQ6Zo;2CQq>3&kgh3kxL+=4qc@9aUu}Xt5q>8~qZ<8K-3LO~xu$Z-}dZ^?XrYnFp$GxhBDrGoB',
+    'S{Rt|CjF3WLVnaz_l-S?zlg32LuFD25l%Uwi0rIO5ylzNu30jAD`p;3Ab1b#-`kb_7rR3W&Nj1xl',
+    ';90@63MRpLrlA!uJ6My6^a|Sy*mI7iokH;LHQe%@d6gGy;^Bff4L@#i4o-=*i*8_?fEwv5T&BaR1',
+    'JT&9NmY@!iqErUO#^r72rpoL8wUZ*oB0qDU~*{;To!88(h`Mfv2}E&PPFfCA<Ze(dN1)d833d>MF',
+    'Q<{oX^-cmWiZWP@8w>U;m4`<kBb=8FwW37*o46%KYMB#p=J{+u=;EIH>aVdh*zQVDP`j(Aqc--P?',
+    'mixqJ)NS|@Aqix^}1xJa=eEPtekFuNL4CuwTCR(7;g+Q&?qfmM&vz7}BweU;L5E+b3__b2J_KU;9',
+    '`6hZpDS$|9+kK98qst<iU-Eb|WDLcz=Rcq7|8oe;K)=FUxd&LxhhsF86gjYF2Ek2o)9x`-wI#eyt',
+    'aggF7d;xBk<KD_G{{MAgj+b-;u_E`hlA@*e0q`RN5_l9fp^h+l_b!st5lvstN>P)fbxWZOalw}Fv',
+    'Rgq=-5u0yOOap1<!<*odei3$Wqu5h%gj8EKC(yI#Mq|hLp**wD!|iPa3akFbaPd(~N#1%Um%sjo+',
+    '~1wO_^6rDM|;Y_Y7B(<C8Ol$<`UEf4-ypg6Dr4~du0UUyWsi>;<EvN1n&Zb?^~8DX!hFTOi{5ZYO',
+    'K<Py>rx0DRI*MRL-);vP{JwAgXJCZR^UWqk3!&UV699d2-938NB1!enev=yaj_ydwwZX53IUlaca',
+    '<ywW_)D=ts@|)JJK_yg^M3*@>o;`)pENTPhw7^@kBh%?|>z|!dEAgzD8+R?^GNBSLX``HcV$kM`)',
+    'ZiDvVX46UivdFtY{-ox>bXblZ7yiAm_D$$YKRp1KJ2g(3>s1!r<h*1JX4&m0tk3}CuodPjIKTwqT',
+    'y1(&|8WD&;xK{8~(A)aOmLN1FmI*9)Fq5nRl|}`Mi!ZEdak;ZM?i~KpYf(=xy4greU|vZv&d1pEE',
+    '@pmb`=sK(>U&cFN$(%FiKWRpuu#?f8&dYVP6><>q<WlZ-h&7ixXuaYMLy0j}a41{&3Gbg3m()=gl',
+    'DSTy&P6v#1@@eKFz_kFXPx`a+Zp@07YnmNJJW&&Foo`Zc-7wl0pzmK;WZyt~<knhEu2thAV3<t_3',
+    'Xbnjen$krlqCWO2&tRpKJb9DQZ>Oa@M2*w9?a=^Vb-a;fpVkLrKDaHJy>XF<+>p>rv;h(aaibX1U',
+    'LT%nM+8qR03J2JYuW0gB*0F+KZbH0z)8Ed+9n3E19%sic#ictY}*OnAw-dGv73tq0a5{8i;_CE9`',
+    'F0{U=c$Z_lol^D71PUJYAfjziO=yDn4Q=OeSiDMoi=vwczuSuz3>-6rqr%v0Ks4ZccQuMySCZi_f',
+    'L45Dx$gEt1D@xdxBbd+)zq-!N}?fz4}u2sWweK>Lh8^<-hev5eB{mq(rgcO8KqcbeP(U|G04yfJ8',
+    'DuWW9P6^-3*V(2{>zNLSk`Geiq2XvsTx9$1W3<X^{5YFn4VCl}eVP?*GDfX{FZPO+5+iWh%A7PY?',
+    'A~iJ;+nPuxJ-Ek8X~r0a3gQg5lce$c`0`otw(tKoL$>BXdiu)wN$knB8-Rv>J9bDQe_pRt_h=Ujb',
+    '&X5xu~}O67GJ#KEti{^wv#@LVo<ogU$Rk9OK(Kv$S8fTe^OQH0h3(6FaDlO8DeR)!^CkF@`wlGUb',
+    'd;NM>DC61trdx6^cNT{oi0cef5iQ4%<^QRr@ynSU_YfKS3SMl>ilh=QjbTzsdS3sHXZ9+tsGkS~8',
+    'Y(FUL+g3##EvnCW^z)`gzeleJm5s`3^FCS-aj=Vqkpm~5c|qUD?GgtwSfwI1>FGHK*w^x<_C&~^;',
+    'L&CP|p*XXoGEJ;CWgiA-!se~Mc8z)bq;C(yqEB#T0$>_yY-D<X`EOal0ufiYXbc}?k1RWq5aazc1',
+    '*7-SkTLTM|<#B=~ap;8$X+x4>ni~90+3e#@_Ms5ne`Ty%YGFQ%FQ*t*&c_nL=m;x#p>P6LPBc*mK',
+    '){gAb$~~+4AtqdoLMMCS}Mou<=P<y9nBHWcB?7a4$Szl*YL|ooC-|)$8P4CJ}Sd;b1h}ip_>_KLQ',
+    'Ato*GP^K(OE-PRk!i>4OBV3e*odPyh;ZVcMVNO(XK9+^to7*N9~@}9u7^|i^*53-lRQgI-+3ZH+>',
+    '-aLTAS7#?f5p1exEZWL=U|u59@UAo$2=Mn2Nu!7Mn}gs^VL>ez;4HXZh_d?aOK^{KpF7Nmq)fI)Z',
+    '-`Gd?(jc$pCkA5E6g`4iU#>Y*h;@%Xe#M~n~it~erl}HeA_u_oeqr3<Dn}#@p;ky^qqW4bOa-MIe',
+    '^uB{8f*RCAz}p~VB*pfY5xgcXacmf6DyXxiJ>vc+<8UcE2tZ44pSMAt-~o{RCd=m?ty>TjqS-9y3',
+    'RiP>D+z{=<O<VaJG^n+_0B}4>x&~*9HhXHaHw7d+&kl?@;{K+84S8y&boq=xyW2k1IAphP@d8=;!',
+    'H6eg9RLSzhR;IC=;}2tDwB<Ha&oyg6286E03o$?vJ|EJ)>Fj|B3X=DBl5#gyz{;pdjJnXr}=`#!l',
+    '+=fm>SsYa*f8bGvIfRwQ7zgZHuj$QLmL@KRL6?Jj2Xskb{X{c5DiJJj2?6HN_X;?y*0{KhNQvC?-',
+    '+(~%#O;i}jRVVQzSEb7_GS)FJ+P1-g#0&v;+$Sx|~v8)U+<sT3Xp#<i_;~v;Rw*Tf2Y7fU=*xD-n',
+    'm!j>X|2DMi&jE!6xj+5*yVG6AFOa^w-k2sAs+#=$b5;RbYL--|XT3POFyWihuofTV2JK<&;L&%M>',
+    'vgoNM@y>kvnRt$F^jrk{I7xbnQ~zdRF|#FOzVHvl;IgZX-a;wytfbp3k4G6;lpW3f(yrBCl}DC9{',
+    'i2^WOm+FQ(_nr>DN3=fyvp15y-V+WXHf8?}S5(#cn<!bEKGH6=V#Am*RtD)@0f46^X#<Ih%0V<N<',
+    'Nm2HNpe8;D+l@EGFSWw=6EorOjXNlowM`*N~lv<-s-_}1=n^Fi<;E1@$So(;Cvt&PNN+1vr}ti-)',
+    '}v%m_DnW9v|b{<28FmM{R_SOG32hDqo9hm$CbXxN!BwP%ktbyW3OW$U>;-l>-aYb%UlclrwF(Sf{',
+    'q4b2-OKeIV^dGy3F)wQrm9(iZ^_VpsvSkeI(oui%M~dKFt4~qc4{Z<%w>G4KgLoS7(MF^zHkp$TO',
+    '|N!XJeaij))|1h!S&oJ+$hj8rq#O5W)GdpQkeK4%<NhIbpg7rHLZe=st@aj`X6ido#6n_tV0SY@~',
+    'VLU_TV3LtYrKDr9hqT*%6a*SC<@?<W_f!8u%6Sqtq0oS9iLN)~0382a@2zNL5an!?u-;3DZ5Y9O5',
+    '}k({%Lan6MtDKHWWhCX<FL%_vIMtuh6tsL|B_vSW>Kz?WA1qK4sYgdj7c1@vCkB97}P;<-1Y{H}j',
+    'UYqXrivmS6!)VF0`qFR)b*rb8<+?5HMuuBfY0Hyul;;xnm_Os2>N6!j`F@^&MUJ_O4^<l?Y8dT3f',
+    '!oP_P9LU_@_rEb_zQl}Z=OA0IS15p4F8i|(ms5rNSU3}1gKOJW@E{X5OR2_I)Lt0NzkWD##TNh6U',
+    '6VxJK8viefy_z~RG_MrpD#s*zP&^j^Ut~_tS5+<{81)NuLhAp0}6app=zN;&pDf$j_tAyCoGI2H+',
+    'f!*aygb%xS#{@G~5Lt?d<Twu4-*oW*5oU(J+hh1V(V3LS}fNZ{?efE(lgbjk9+>=h~T(MS`V;ehY',
+    '()-v-y>khDlDE6{aW@tA!&Hvr=*)dhcxt9R&v52s4Wo{po=(fBZ;nxtH0FyPz3ym+!dKHMj*{ZIX',
+    '87hLI&6`guu2WElsu4AR2^@_!*g@jS!UQ}}ad-LnMxI%7ICE}#Ok&!wi=Di3>Ys(j>wya4Cuh`IX',
+    'X)9?RGefH}K`3Oyp{V}OG?}R2p>ID?!wHY^bp=&wiG;g)OvL#lRR2Nmqdai+2h!wF>_)iK`PZIj@',
+    '3Bv{;qzed_G03}G;?f6c%a62u0RO%8Kahx;nSCHcxrRl@Eb~4d-<xBw{dLifOuFUJS;e0ou;KdpX',
+    '{YQ(#!FW!7cs`X57hfzv~jNy~#5Eya?$9`eC?g;}x@h^f?trD`e8*cNK9h3}i;FUtT^|$5OyNSpP',
+    'lv?oZRl%lmPzFo1zRP1>uCXa*4dKp|Nz^CJFdG$A0z^-B7(s^7B~0)nE3<Q-<Ts+<N@lPG3#d~`r',
+    'HV|m|nhRnKAP|t(iNhM&X2><o5$a;dwFKeP#vgO#shzQK&V_V1uu75V*ToycH>iVj0jp=GItGTPw',
+    'c^_X?U0v3s7WQ??g&;(KlI{^9n^)G3_KzE#_g`3m=UjaAb8NIrUPc7C8WRx98qhYoQGe~Yt!0v49',
+    'oXgUEt)R!Yack&@Q)Nfq(1*prUB<pNVkCX3*RPNw=62gnTzrMbZt4SJt>a*bPMH_0>m02BH#t1$*',
+    'fY%GC1m}?$-+mL($ARZMh}vn|ov1^u?74%am%g7tQC|mZnU_(~b}YO$?cQ|KxaUjRV9d62HoNs<;',
+    '-e;g*lIRm%)sz<W%DFAN)Lrdidj4E!$b^!ea7ni>-$CUpRMAHBzG638mk4v~@uvDtyl0un93Pw=M',
+    'C#W^m~)knS@RA$Q7vW4+K?v(+cGoUL4rRlH8QKO?QTn^JKX*9tA_RCx*n^S(GKX~_>G?sFGYoCIs',
+    '!<R24-7$Tko?B8klRZQ#227zw_<73I!`x^p{d`zSKY;NK=9fkelu=vwg#r*3B94?N91WY`@NA{yy',
+    'D%)`S8IfQ@;FU1;aiDc?zrSaJKEJ2C}JWPX5$*~Z>d5&7EsfhvrQ)T4K6Z+SQ_B>^86w~op}CDy4',
+    'x?@!13V$T8LKiZ+VC$XFI9Mfy91pJsjQt*MPc@(DlR<3FcrwwG;DhOfYcw3C5rCU2<nx@+O4dlpT',
+    '?{^z0LHmI=vV$<LVjav*Z{*r=p7abI9NV5{4gZ87ykusV)_9n6}1rc!_nOhP=mhm}Y}&2XvMo7zy',
+    't#3e_D4@B$T7Bru!rPBXFp0T-qwEX&D2a*vg9@U0*i1;G<4z)ySvvo|r6R_+tuM_7anX-S>+*}0r',
+    ')IJLG6vn5S=3QF8lz?nS*Gu)A7Tn{S!`+l}fj>FV`%9DX$<X%Dr+Mi6&HL^K!x~NR>nDj&OmYwAT',
+    'bXb@QD!R-u+@QQ-USJHBPI0h__7yjwZXmheW{exQk5I-2J#^XHv`C<)MMrieH`9L&SHtxd!DLW5K',
+    '3FYG4>Ksc>snoj#xn_ddjtZrfA0~y^=27QU=930mv$pAYxC%QNogib3a*EbXn^Zm2a<&XY^(Xlnf',
+    'W5#z;-OL<T<a-(L6#2)_EhjS*Ewc^6&A5ghmH2?%ZL*?}0y!I*qHo0ahXz9Lhpx)bNf>8HfG%ao|',
+    'cgDc8sj84Tm(8AO7^WR^(86dsL>r)VmlJXCt6`G`Lsa2p(VGGahhKU)4y8!^QSq}Haaqu!hwE#+n',
+    'HOchp%6OY)Tl(4{-4W#W+=iIz{KUr82bdobF5O@R8#+HC8;#zXB7|RxNjJOSv-61Mykp3npKDX`p',
+    '`#>%{^`EUR>>MhsGX6qIS)^4v$06@5%%^I;9Ki!fsA>&yY={VMJsa-$|x)qRgg7Y{1oo%hhXZ8<!',
+    '9IlBQ0BfC<n$37rZIyh+cP)oHzj#eVHUkT^G*kXvGu4qz7iCNeK+;?bu%(E*8TuxTAdk|6BdJeLP',
+    '$yGSUNlzcBuWqzhu?my`^kj1CVpFtc1muZHskOK)_MWc0}uSZ&XUN9&dHIuKPe;JV_We|)_}1Toe',
+    '>6@36gKZM+|W2(RlpUd>J+kVyPO$Q<P%gY&0%wx3wBPee}p<4qcZ!2c_MeHw1BArUg;$KWfBQNhn',
+    'lzR>=5g6A{W{0DH1oAV#r$mgNdCq1VD>LIthjd$cT>adrQeu~8@>6tj^=I0wooQZ+>Od@PC&H5(T',
+    '#m%<`rPdUBiPCjNR)?`M)`$;WI@QO-Y|jN7yL09G--#@YB+pXMHrs4c#0b>s!JHkXg_P$oGcxVM>',
+    'Q*vgx#&xmtRi3<ub0)oN5CcxQxXci@d_E4p96dj93BA>vH_a^sJEGEz<1+y-~G-Ll5a@OQlDP;0w',
+    'eAqfL-AWXv^$LI||1Fq)31+3%>Od>$!cy_t6&zK$5`TtSXDX~!kNlSXZgs9q>n=2NKX;0P)geCh`',
+    '%F&i68Tir0mNk-nc_DSDMpQHQIm{i@#G+bKv)2P|O0g!zq@HlHQjXX){lh2Jk&mY5a>RiKL4+wy9',
+    'm@PvCDiS7Yck^<hqKN|q9sN<Cx8YVnNPn^jS-_*ib$qr2CF8sc7b6Pl;i<qA{mOkL?n+!rx=1P9r',
+    'Est%aG(Q8C2n0gCL^iZINsSPxzNR1?t7V84Yc(IAE+i;o~%l-<r9kQG>C8^17_(!`r{(~RmTe|%p',
+    '^T(trm+)=9z>&8c~n_9IhP{-JcX#;5O;3f?i>t6$Rm!*zH~uVjA4hmbDC1NcJg81+rEO=KkX?StT',
+    'BwV~C4AVrp0NAWUi6(it2S)_bHh7q@@RRcK-4BD3(`3LZB8D_kf`Jy3iVqP*-weWj9H1!><MXiX~',
+    '4ZIlE?3A}MB=`=UK%^XyBy8L;dvk-7KaYkvZ3Cm`o`&H}QW_xg=?WVfOw_vNtve!$r<Y0*9pn&w9',
+    '$#4HFJh()PTnC!7T}kMc-=w;HdLBz_6MzYI@d^BE-k(bG_}84(4|cYN>_+Hm*~B^v931vSCjwt~7',
+    'e7U$fr7}r>Ks$ThrdChF$J$=<puhD#%%;}B#C*J-{T~;QH#VpJ$5a6SjSPmb6NkY8Dr<q>?cA!mT',
+    'MR0Ja>p5T`}8;J3TH*aZR^VCm;u?N!J7VxCCHncNVQ;pOJaCIB5YSBSa`$H9G(MVdR%#|FQ7d0xa',
+    'fdMT=%Y$IN2)eo(ujlQ(P>5t-+WpPU`nUqPT(J2(B0;HajB>EAvRGjxiLMdJCkn1DP(>}Az@-xxJ',
+    'DVN~K`j$5%oc-kLtx^e}^3Mn4s`}rC9<u0DlaHh9Fffa$MmaG=QUBqBM=V7yIOgW$t^iH^9V&Z8H',
+    '-x@Q=<@6XoEsyk(A5boWk7_`x4ofbH+V<0)P)-$ytnrDZf^kbx6q4|_fAKxs!1;P*EergdA^|7Jy',
+    'O=bnxsb5W(;xKx0Z-gPRF%b@^C61`bVc;pFNy46#XGAg1P#{=A&SNo2TNc1JFLY3KT&^mK;ZF_TA',
+    'd6A7Cs)f<AMU5X~SRvV8wmq`QLNk^6IoieuhcoW_=cXOTPF4zezLMw!g^Df-w*0<xPWfdr^221O?',
+    'I`rBcW4vf?G7Jl<B)L07`Lg3dft;eZ}!!9rveBFRBVk!z$Dmm&3ElnNhg*0-|>v||;^?!@b@>r5a',
+    '3>*`e&GjM-oia^k;gK*?nSd8vBVwyhnX>&v$wc450Pr?qnmU+0Jt&sEMPUvIRj>7T%bFY0a>~(u;',
+    '>M(XURQ#>pq}ugP$<1LtvUh^cm)f~!>?aTZ_~1X}O}k++i?eUO63D{OPCJQy-}LnEljzyo{UWWhg',
+    '=koWTQPSje9KdB5W(od0=Nl`4GZZDbM|vST9}okD*H8JPPQiZS4ad}n_j!;8Mz^82CeZ0<qE!Rq!',
+    '~*-`;0GESP!$7`rX!111RH#)=V(Dp&DT-Lq(hcrpw(9S34Ld?Dai-!}FI+j+fpfoDN{ynQj{-HLI',
+    'MbpC(IB<9r}eQgBNCZ3P)|`uL3;gh&QFrFulbQYp(et`D!{$)KB8g4}jd_WdbA!26t3bbkFF`BSW',
+    'G0mB~pc+gD<-KQ^U?@9ZqLmZo#NhVXyTKM7gbsnucyFM#cF=hwV|DqjxyQD2&y#+JNMjxEJ-R;~G',
+    'XzJJ`7ZaF)yMDu8sqf|pP)XH@9gm*HwQ8<XtndOyezT>bzJwz4Tgsf;<PHE7*upSV^Q8O@##rVz>',
+    'P0ZX{|f-B`O{qZ3v9a^Ovc*KhwHV0vw>!VaPnD(jB#w}dBPlaTA$|%!|o?qzKPq%f@sbfpdUVOj2',
+    'F<(MnRl46w>5CQ8?-@lYNr`xC@!yGduvl#t-oF+_tdg@LY}doB1AI1N#gFRgS(%lT(F+<9IN>RUh',
+    'rO8k<yx4>Z$rL-LGK6@EX*CDa0N=0Pv(P~5}%?RJV59GMW`9U2{_jsPnH=Fu_UMzI<Fj<c1XHg%R',
+    'pO0~qp1s$#Wt;j+pv#=ao*zXAgK^Tf%w(6J14U#JX-60+#qU~^B7DHw&a30dV6+x;wOS}^=W_S{A',
+    'pa{>p$x+ic+fjV~o0yc+C!6HLxR49!Yisp*3H|yu`Z+O7O8y0_52<krZL#L+akeM{-pR&ykwV_TB',
+    'qOI6C=aeSH0<>D_9)Wx#s4U{TruyiLduf&t@nt0<oGk$U*p+8!ZsY2`SQAF)Mo6pX*=MdWAh(;n@',
+    'f|$x9^<iaHS0o3s0SdNR>e8hAQA2!*Z9%L%H5#ev^b73R8;)8I74lu^f$peDX^#7H~YIzY?*};~G',
+    'lbyYg4TxFtGWE-Dhugcb70NX_HjeLfx}upjv4_^8A&aonH>uvO$`jl}|@xrAM+-PAT4QakXx5*va',
+    '=rw!#EpDCJ}A`4UrdXQLc=N?YHujCbvFC!Ho;{bBqT4$K!%@WDMp;?NC%k0`nwi2b8WF1$~13$xi',
+    'za&jNorVU`BEFEIwWu$jXl?O2g76ZD&B}j!j_&D@bRRYfFa)HDJ(Tmy*xy;te}kq7=Ptw|zPY!^%',
+    '4P3Tp?cow@;-WYo|v)fww%t4i>5I~as5U=p5R6_{Sb#at5o!hUJ$q#hpv>39UG#dM{dAcm1YyzB9',
+    'OGK{P?vEBzw;P7UuG~<sXI{1(0vg>;HV_7%{u!evSny_PFG*<+hlN08$P>N7y@o<CKvN`4@J3kP^',
+    '2v?vwySh~Ble*o<=`V{UfkS9t@k@DuW}dNly;wEMf$nbWnRqvaeFU!x~*?<%ny&Ntib&o6_{q92h',
+    'W=R)MEUcWBe<+dGPdl%iC8A--B1<z=^UJw<O>Bl4EWOt=q?UwdpZnN-S7Ib2nAdDT5!4yZhqP2Z8',
+    'ovi0c^G<!Xi1eQB?V6IAoKl56EF5THa}Hr!f(nT!D4E~J%#=bucaKK$*okPd#Q4SJcMNZv`W4Tr%',
+    '4UndPi?sRiFj=0LCo_D=W!h|jk~a-+`bfK1FGN&w>~!$SgB!_NMZQRt`?8sT+c6j1$0nuxZMMt?O',
+    'B&e-?LliGZT`?)@XeCLZW?anSxVtedM#~mJ#&%XaRB|;mt<1sSGRFcEYsdIn<2wR301s4lD6&CpB',
+    'L-rDR~tMDj<}VjPN*&=Su<`1dmpU7)0aWh;O~IOwwfqwpgP1TLeHL{{+D?e}~aO?Bf{F`|P%)=d~',
+    't(0G^#xoj(%rnyw5F~V7n!_o>k>ZKT*8LJ$thfDNt?+sWPuA7;#yyOFAw(%}t66Kl66k`($d!xsC',
+    'Q45|tW!CGNZV5E;=4AyZnUK@|1th8TKk4a7;i8Tl@_8|d%gLFN5HBtH<z__orCyLpNV1Z7j%86KV',
+    'KMaLg~~nB=MNW|I||DI5dI5(bPky0R+&a@j20oe=-yIDq`~(Lc@({;@r}b*>94{venbo1*;p_i{e',
+    '3FZK)5a$kT_kR31(8^XY=|oFSfd=$R=@qKKakWRh5+}75#mI`U$NJWBXu21m((eo~Dd9wR@YfsD!',
+    's1(Tv-R^J+vX+;%+ucHTTW`mp*6mKiQ}TNIC2hF(wJ62%>!N0dg$Aq-m<E?{Jfp>1CEA|&Am?=0)',
+    'Ji8F;KN60?Tx0Urd_1n4)LI$^+Fx$?#<-X@r5=}|-dOpwwGWM7AehF!9Cy7Dz+Ty>?^t^TR&-;ck',
+    'F772%{d<r#rTMO`K9UU1VyrFoR7<JeOP~laK-%m5c+`))D)auB%z>-9;ZRmKsD<IZtfoGuOlWRld',
+    'z#pqt{RlzN*SHe_*IO#_m(@6dF}hK4e--HC|t7VYQDho4lYsMQ~AUq6OvnmYBL?J1*WZH(w)C2dz',
+    '3;dVU0uH+sA~lBoTf=0CmjA;oz@UD%~MweNl}#d?=b1ryH(ss~W07a7J@Z(izIsGDs+U`qiV`PFh',
+    'wu&5MgA#=$pTpF_C)42glYA91oQmH0yh4{Q^u8KKQ>o1c?=DGVNpPz%{S&aL&oW#D3cJxMuy0H!K',
+    'yLzHjb1R*j=trx6$6lqt@*K$LTQ23n5Uz~7!jn{Re3r%Uv+R!$|dk!L9ivgKJ?knfE6;A1pb3NxB',
+    '6(98c3xYgSG|)deQ5jm+wB~uxo3q&`S8ANyjbiNpt_O~fyObc1fT|#42J$*}%eUK9e_B;bs<c1MN',
+    'w7ETPkt2w>4NA6^aPri{>K0u7Ad|J3w}V=7<t{n=`iE#HCEz%CImP7|Csfwma=Y(2dNkKMh<JAX{',
+    'O{wzAuD-C$JOyhUIF0?C()_hTLear(%u1crbCJr<VX?ufGW$MIDFZ!+;Zr3PhCZbC)1=B#is|&tB',
+    'ZjdIAy(=0k$jd5FWHiC(6or38t5xxV6_McigcjBfSOX;p3CAxWmIa887NMyLE3+L{Ns1cc#mop*}',
+    'aYWbC<<qxG%jAWt$8WX8jE*br?D~Wc38WY;(ow41wg4^KAmg$S=l?NYts3M=^?F0T~=MioTmi8Hv',
+    '8VYO?ATa0;G;vcO^wNq3`-b^5P=2DWX|O9M9dtHt$}B~N9%#e@0%`emeiH|4XV3)<^B|d+0__+DP',
+    'rDh^;=gEEUHxaY6pF+iY(i~y^hW~1owcot4yonAzk*Hx?s=y*Dx4y(ESM*_#ec)^CQWbP`hqPG)_',
+    'nUxT>$mN$l=-(2`5^-J$-ryhfypfE~m1ep-Hac4!#1XO2E?W8~_lD>0|aJx$=DebIIy;#DaMNctx',
+    '9GKki$Z=Vm#Rr&YO8&S6Jp2CE=%jPqd(#!4t8V{Z`f&fPQ0)jxssrMrvCX6K6gQdOc&@q1^(d<3V',
+    '2DVoeTp^MVQK#tTc2;)bM2}>Sh(8`h}3$=Db%6b$=qx-CRi4Z#;{${31sBD>bx|e_@{c!Bn$+%!7',
+    'iKHM<Yw=_jgwkhz>Pj5sWMP+r2^lOV#k75nr?sL+IGw~dKjK-L*&9&&fC&w(t+_CE*0{d+++m1Gm',
+    'aCh2E{?Rg=%3BI?;Xz|%WL+#&(z!EBkwyy=G2?2LsE9G&nQ?VWKGg*BM)@AYGQuFzSO_k&^Lx-s_',
+    'k&qqJD*ByR$ZXx!Cl-u3d222ozy6+9|83#JPvGX<a;ZZ}n0+fTMm)9GEInPfr;6(5wA`sc9YEA7}',
+    'X&v2xy^%ZF)L=RH)fbf~G-IX)7cJ-#^0;bV|ybW?f|F@-R8?2dWAVNV?(!-kwBG!Sdc(QZO~<*$<',
+    'y_Y{rM7ia@)xNR1h9M=yGon2XKk}j2jnx1ZsF(D_Ma|0`jyMK1G8(H9g=v@~rCXI+{R~KW)6FR~i',
+    'Crh_qf8AeIVhDWOJ@9s=Q&=?_8kG8XT3xNjm_1dnST8qs8-$45oRwQ+1L9|Jfc@2;a22HV8=?sCF',
+    'f842B1jGG)OOr&sqU}|71axX5))WBfvBJfWDXz{C~`*l<tNcO$NWNav?G#B{-8C#<`e~CXhtHfWT',
+    'mr}1PDcQkLf*+|CgQ?;-7j=tQg^CMQN+c@$8Hla5n)n{yJUA&<BWSspdVSLHfq3xjRXcG1Akx>EA',
+    'L37EQsivgQ_**i6gWyQ$2o9}(2_8i=Be1QqOq96K{bMUt)yoehl}ffyIvN%dTcs#W^o??!-$%KIM',
+    'vtxo@52dYM^7S)RP7sWw241|Bu(S!x2`AXL<2pkmgle~R>mX~fHE$8U!76VyXC?kc<vtaud41E7;',
+    'CVGkEYW_y}xYqqh#8U8@TF%tjU%$%o_+8Q0qwQDa8m|`TrP_HYm2(#*C1)@7YWn1H@sm5bKjH{iS',
+    '_O+_zgXvKDU;#X8cu!r;J@C|{F*<;FP!qIzj@8jfX(R|J}5;$I~d=imYB-f2uU8ZqO{&eikKKl?~',
+    'O%)CUj_C(M62rN|xXJ?Tq`Yzydb+3MlVF3*M*^nInP2nd<z#8dJb9mC-T;TSyL{w&t#f7qKJrG+L',
+    'BG#?H=ctrRP-?KPN8C9%L6a{@mis&_o;j=GR9gix=6mlh}!VdmmJvzap~j1^dNC?C<hy=J1(!2mt',
+    'f=l$`aKkewkzCy~`#}f7oA@Vca5~!=EdJG>93$jl9LC(K79mpA6S5nxO0)Aj6X71^W$_tRE4v}l;',
+    'Y+#Mc@G5ie-^_yZ6;9i6cC2(p_=+b|XES`2{_s*v=s(~2<0Rwtznu&Q*;g7CBS_lW9DeQiW4?(Wr',
+    'ITQ-I!u)(1XFGU&RF>jk!o=;b261cDBx$B55dG7#A{)cwHH&I4Mi7nev!5ES9zJnWc8r?v)64W`D',
+    '!=uj88-V%R7DDCbcTSe}p8BWC3lu^g&5f5KXG*Rwn3}fHEUt8qom?Y0nk}|AN!22^t^!>U3-`xid',
+    '<)h9VP?PJ{R)LPKCdLIx7sO}8GueleG&TFIuqT5F8+ua3CoOP^fA7AZ_K`skKlH%jtKHk6eu<ReX',
+    'H)VIij4(4f>7&PKL6QKm0eIZ}0H+vb&L99blfS#h>7&1}{O;C{=k~-f&>4jh#q-TX-)ww$oINrx4',
+    'BQS#e+%senm%*`F@9mtFT5i;lWnS<>!CAB3S2;Vqqv`i@VGo^o{yEat6&)x+n<g>7R&ONAJ9q$;U',
+    'W|6eucKi|2ZDddG-4rD)Z9RYzNJQiK1mIrblQr>(=#h8=I17xC#SeZixRxHztA#fPcahoo`gGNr1',
+    'IAS5+MOc^bVh2MIt0_b4Ri)0lYm$u-I$M1aSQsKMx2s^N($#w!&lJDBb&5KOk1{7VHglrI_)5B5M',
+    'nm#1;6Aa3mnalW<m>Z2(9Xw9T0@cF6^BGNAhnXZbaaF6-c?sxF6@9???IpYis+>A!ath{~ClX56`',
+    '}hQ}7H*Ze8-Zh0N&!2lD-)vnNZ-T4Z7Jg3qLk<cA1miL&2{ig&9vCy;_)|hu~-}R_tc&xgL6P9YB',
+    '6adMgSZ$O`%^6LHf7w+^4Rz$8U{-6H1?HjE<{5WoP#pVWru>`m@1fD%D$1f8d#-Rk3c>Cnrie@Fy',
+    'gEhH^f7jLzhJ4kF97=pXCg+Y&e3;%`3hhojB$w}Rx|m(z2F8ixTBn^dcfe(xDEa#$Ur+=6kYYXr;',
+    '=IalSjB-jdTZ4wrLKbWyo&~6w~l24Ap(@LR7dLzOj?|JC&hM0Jnh&KKi(R-6`Kt*}^=Js-&4mXCH',
+    '9n9PK2BqXA{(rp}Uce2~r|f#9-i75)@f*cJc}aDBbZ)!(q(88d^nA)^j!nu^l@UNQRx)kpp62DXg',
+    'f5BfhLPfTxPT;%87?Q1W_IP-;Uygwk%+m1tH_OeMr^i*2hC=C6|I)R8cWsP69J92bmNQbdv71Pf(',
+    'V<A2-b+-UnQ_6OWoi+{jdqHI=>GzDWa?Y^XLVGLOD?F;M)ZT5mOObo@!T-f>_xSYM>q4c~8y%t%H',
+    'Rg6@@{`I+^zg6G9UD2GL|1Xz3910s4VW$&2k)ES#p|oT<?Zd8Sv~a)4-ucu!$j<)RAN+tg;*FV2}',
+    'Qp_WHN(Uz851b6d2$Nul1~c8KH*I(8Jlrw)z=H%Zpzm(|(8^z}n%W&X5>9T|xb(xzd0C&UyqI0*v',
+    'ga^@)I9NQ@(-IS}x1e{aH5_<vQUpe(zjk>F1mgLbOt;63jzoD_@y;uEERlF5SDVD5?SQ(SyDyQDC',
+    '3r1})yyOlT^FKKLMP>9YWVrHsI#@td=3-lF_{PkV0EBctlOMh)U`K|n;!g3Fe_~#KUFlVH8>uC=B',
+    'K?%G)ESpFLObd&lktT`c%l;G36eE?&47TV<R@-!K^p{Wy;u?pm&xSE<8tGowY|suX(`J}*r1TpiB',
+    '7L2bK{-$xZ;l&@4u`hVc{24IFM%}#*_fqiN89?}O+1V!f{z_ZpN?y_mQtNgMn9_AH{vyj?Mc2AC7',
+    'bUAZUqjMdcjHlnaJ#a!)pM*URi`nPz}moY(}WPy4P~M9sp4?sYU7cK1DRJB)Ue~e~7^i6B1mbWEm',
+    '>Vv}2%-X4nWgs_@*fXPrYTKj|sBkHWOMIo;3Dj|NbyA>XLYF6a-{B*2q&Vsvh=X@Fp=#A!55L@-i',
+    '#qw5A|_2_AjU@P6x({3||L$O@I+4z8!cEq_YdL8u%>1({Bsy>)&vD}jK8pAn&gJ4Q=%AU&d#h9){',
+    'tbXud6wT@4>9n#RYQ!e&X^NPIza;fHGX-G-InP6wU&TcJO2N|*b+wi2Dp7yml*WJFgWQ{z|2Vnv&',
+    'o=fkL2@8DjGgnUS6^0HhSkAvXgE(tW4cHw??E;F8w9EFvX7(!1fwc9n$la8FH7_oZIy7ACPAM3Xa',
+    'Q}?Eigvt?L4J#FRNN!y}9cz4K%q#BRuo`^+X82UCX;yl3!M+ZIhx?O#a;&E;7ku#eed_8ptI(7MT',
+    'dB9`Tb=)YBbQzQkFh=(CIKh3;N%{^I=ORm+B|x|QtI*sj@EFn7bKx!S7%XcB6J=7n}A9YhO-Z3$$',
+    'G93#8dgPFoDC2&r<*N9P70``3Rto&Ifoek+Dm<SxONa~9S4bS<HgP#3iA&=^XM3nK>!iBtvKEnO$',
+    'ZBnzq@;{O-0O_zMp9fm=F@8)3@C{9EM_>XOh{mo-qM1%FDq?I)P6;W50xR(x9slnStJl}kQQY=NB',
+    'Lc29AyC<YnLku2&?|!tU#k8~6gPOh{ny5l$z5ye|F&x$QPkyQ)ce@!MpdNvDqu0;W4*)R2$OHQo-',
+    'U+0^!N-bKT9#9Kdc>FT>r6^(yimi$nrY5Q9G2)9P(mkvP`$FAz<2_#{w&ILgitfX`?2wkBk}8;L@',
+    'CJZOz4LebL1Mvm$xihE$OzC*jW~$yh8RKr7ckXl*>26atxvv^7XT5wDxWL*H^@2{P+|+e!Rr*!@=',
+    'R0S=m&M1C<q4-g3$zcEg?wr87B{c@&#DDi;=e`AIxbByp{2;R!MtN^W)i*E}0!$NIXmkGB`*wR^E',
+    'f52gfY{vJQy;2*!)sq6}u*oa<Oq>1mwobgSu7!i%^SIBOh&#FC1$#KWBm_3H7VU|d$3hAc6TVy7l',
+    'w+vaZ%ku+Oq$UsSWgw<0`7{auTQ{WjoAKoe~o+EiGu#4;zI_dgQ6FxnbDPYETCB19C#v_YA0^2zy',
+    '7Ssc5achvgU!B<x6)uttxY#fO&z&-Tc!h+!-Vd`X-brZOs{Vh*_*KPS+}zI-*BQLvgm{HYp&CXXc',
+    'w@woSals-f&EuAR9!`ViH2&bc;wbAIq72d6$8wrePwlwuF<vZ)L`ULD(ud${EGv~d7A{q85<Now}',
+    '6CGPdnEsoxfg=l1&@q8x@J#g-}_;CMY^~8V`fgO<#iA22f)A|iW-`?OzIRv(7-THWAl}=JFeUUh_',
+    'EWbJU3pJS@xET&7AK*$p?Mubd8heAL;vCe*`6@{+ZW*&5#lw9D4$w@oG%N&YYfjk;U89nBDIf09$',
+    '4;uYV8d|(_uv5PdQ&tUv|PU3Pu5IByca!1>;T9uIamf`9if*(IBJ!HK5|~`i$2mMpwOhnS}ZvJjL',
+    'VC-e;>}qZ>8wL$Va|^;l$ka>p`OeK;j?8&iv8-kDv}o#{$obyWEb`8Ublz4X(6PGhfXa{C#7gYnj',
+    'V5uw345$6j)y-{x~V5{?xZto4s$4tZ?lYfBpo0H525rsad0*a<smunk==|B@S8uOVunQ!HDmf*qc',
+    'q2JMiGuT^#8klP+}_xYn)twhg_H+jd3?9adt`8mbt(&#FZN2q)7^d8@?qO6wt&v$K&Yw@qOQ>?_b',
+    'xBamux0_OL^x})VcsTreS)KIx=3b1C1>|`FA9<vR@Y>AF=>^*l4Z>X$AnFb0t%KQ<SmX+kV{m;{<',
+    'Y}W_xs?}dw;P2BY-Sesk-irom+&1u%z}whF;&r7luup(lsP`FG8||&P06d_6d`f^B@R6)_MUQ46=',
+    '<(s*@?pbP^vn8X3P|8fZ1vQ`UX}{=^r4rY4$25T>}w!uZd&QBos9gS6cCh!$2uK_6o|4HUrP)RWs',
+    'i!Vx`eDg$AJ?i5A(Drh=7}_1JaMJUlo@Jg13`o*ZRj<7Yniv{6%Y%h1!Cd-$IBW&(;58RuLI;ib~',
+    '#WICFEezcmdlrbHRnW=C}s&+#^C@{VU2_&2i<9FM(xEFElS8aD>hRBB$$@t($_?tPndEYFkL2M8_',
+    'eR{}LV2OjduB$Q@Ig~j_+oy2r$c_%XS?#xUO=1kGn&1^HrOm)Nkyl1X;3+kp6b+Z3H-Gl-is@jZ?',
+    '?Vl>-Tv+E|Lo%proH8#k(9_#xY_SRU-!D^p+9tarrb*dEevARIb;O{L3%RIE>FI1P*6x;GF0QrK&',
+    'SUn%cq}9GxWw7L%b$f21E1^^ok1Y++If1uE716^%9bm>A?14%&g0G3|913fo&CyM#IGrGW%mG0lr',
+    '&_9>q{+;GS3tz54Gpsf&PAWGePM;HrWE=VIaste&8EBnX|6Sk!)5A0RH3(B2el*FAK_{5|UmIT;2',
+    'p@x|%Qduxh~1Q>Q%8T05Lv)c-H{YEHL0()a+J^epQP5$&9f)2WmMW;<Ni4yqQh;V?Sr$JI!PU-YU',
+    '#tNOU*$zz9ZV7#}BpbSh@?Sx{;v&iAEeGh1o#5a$ptuJB@ck-=>G?z|@j%Xa3VvKylH~%a#bw$Zt',
+    'b00?Z}17A@jx*=uTe=S2-;GFv|`%c!AQ{rc?6r--t@e71?uD_zUB@^!d5isVgkDObnqMU9$rx+-9',
+    'rMI-U#wEfG<v|9-e@;AAGmeae`77Js<h4uG4Bur@Til0l?-~N4gH3>gy2kL-g@uwIFFd7kMBjwUU',
+    'mZr+hkV`PAK_aCgjua9P9e>HF_AviA@eIrrP@jQPfETovqX|0+|dVmj66X1Vw%Ir0G*a(mXSA!P_',
+    'r)jj`8yvo0JCWKR*X1TflP=S%9pL%8MiJ4!cyFseaQ~v=~$7wFz!YURV%;AmvU~O<mZe$&^CIUst',
+    'kTyNdWB3X~VCw}BmqEoG`&Q=CZq%{umR|UjXn|{kVhvA}^t>o4>}oxE&Xhu0Em<2h-o&xH3-iQK*',
+    'VI-CXe54A*xo`-%viNoZ(tIuG3PsPMO)kY#rBH<=-yg1gD~S8r!-Q*B(*pNEyUq9@&vBPAbK2J&H',
+    '{T7w$>E`MmZ;d^#QHXM!)w`-fwhh^S<vE7du&h{LGkm-(sdPQRmq-VXX~?DqRopt+{LyV4Sk8E74',
+    '`hi173qB`UbA*%f7=&S-6TnsZ*}9-+xNfqbgIeenBIZ4XJn%KesGgX3H?D%1B8cszO#n_~!wN&Xj',
+    '2_A2Kbb^LA|*e}uH#+ef~;}t(`3kGYah``Z$rvTF8M0O3go{~Ha+w}IY5K6vN{986?oUf&@`4Sy<',
+    'W;VQnULyd;g>6B^pMNLHbbS_NL~bl<-&46j>FkdHb-ji|Z+*&nQo{OgTh<t2WoMj*N)@k&fa<0Y>',
+    '&d}5iBu~eZ$6WO8c#W6Ne2-3KFihD_7sI0ev+a#K2w;M7df!B-LEbnJe4;wi#9}e;Kd<q`1zuEp&',
+    'Cf{Bx?j8@YvZ4ZnI}ZhM=WkV+n&k(&i8B;5ZVEHZUvYC0S>*qdUk|gT_C<Zd+irii1Jl<EXuTsOf',
+    'cw=i&(De2NpFM=gE$mtPWJQwBOk!JdI~D#+B3^G2;hdUI2z7-@!)0Nyd~)*O^>&Ka4q94?+7a5+j',
+    'Lb>5l%eexRVXs$iiOu6V0D-QQW7jQMo92h($2i_UIzVhaMqdF7+*y?k*fVnoha4J-xRh_MGz4O!)',
+    'X=npf{ortAVHxPg;k--g6R?!Mn4NdC{%$*<ToStQx=s&^44R|Nh54&h8OD?2E4So#!1pm0>X|D~h',
+    'a#89;eC`DSV%q{>U9XBo-oP979kAFwujJE8X6RR-*dUqfr}CYURI(<lZ_<8cnPvez&ofef^0!3RE',
+    'w^mK>UtLSBx08@$6ou-ssW`iYpWTSHczjTKyIIgQW;p;As-czOh+idvE9wP8xHB$J}Q4f8ODsV>!',
+    'lwM9X8LO-^*rYfzx<P7O?QHN8VVSRIzrS%J=e1W5pZkFd_qkevD=gFo*+-RWU&!)G=14TJiNYp9@',
+    '}qD&(RQr_hX`o-lJ03ut&5AhX1OYWbh+$Z+Mu-|sqsD%$hx_%D5ID)#At4>*4^W7fd4{zxUW3kLi',
+    'r0M`e?nI`g)#lORp?E7_9NYfs@;hXZ68FL*PchBV<EYT)QOa^&J95x_C!wUpq<%Q?sq7u(<-4m}i',
+    '*Vo?Jaff}k+3tCpik&XtvD|Y8ST$8aq5Q0_3ZQ*sK#IM)y1Aef=04frL08JU9G}};`x?6m}2C5(M',
+    'e+_3wNjPY0)(l1UB~1`gc~0W9)R?n46%@)5uW#4e?A5h&RC#%(Ssg{NA7G&g5e=jW6aUgYqr%-2t',
+    '!Uq4a%c9wTkf-6z$+!E|IH+7EFdruSWG@C>->lEBloB!%D*txt;-ju)4G7(-jB?KTa)n|f8suCnI',
+    'E7j7P)^X?j+P<YWes9RR3dCh>Us?b}Xc~R@ElStgULC_dybS0SwwmxC1_T&@}X!A}tkE+)XJ!m~b',
+    'sbOOty6me1M-l9>G~0?~BFCK=D9??m%NWdN6`URvOxVuQWo~gY9oUKWQmXR^$x#rNcfl4-kH|C^>',
+    '}}QXS?P>l9O%e5&Om!unk?cp5cwHF*(DiaRk;5nnF>>u97`LZ$Fy1(<b?a6=hYEty1FpV#bh%;9)',
+    'hv3yny`S5ES}lRGIQ60YNpJ+~InRB^8!P?)f;X%bx!et2wk~`Zu~DXlt3>&m@`7z!>`BDf+ufVHZ',
+    'Xv3d(>{H_C|vQhY6%rcw+5PMuYyO~b4!d7i+g@g=;w&VZE`T?X5MZhYIhxid3>2?sc4pB1{;u*?=',
+    'La=Gjtj$Ap|Z2A1h|Foyr-FIm72qV8}`=@~^!aSshi;Lkqu(|&R0W_wu?r@5&?@5~kX>tF>tYaI@',
+    'Xkl8k!3m-#sbWVl_jivSTQdMYE5dIg&+X1icAzTE#bGq|N(8OqUDD5<?pYDoaQjHralo0L@(N0_O',
+    'dJx1nM;Fc*>>#g&J)r%o^WVI19LCcZSKEPDetx1=uS9!_8N4_PD;=m5GZPW(hb)Zp9ETa<fU<hK#',
+    '+y6GO*3zPUIH+ToQ>u(nqw}^iJ5mIu|yi;l!^0u}n`~4A2H5%45It!kL1X2VvhWENy68V<_388`-',
+    '_INg?<1#=8%R0(7ig&etw$1`9<h_$mper(VKyn{G?$N8XpT5s%O2<lmZ)+;6UzDgQ7c<@_jRYFU1',
+    'mv4))?oN<ip^#@PGt*(?-M_vXpi$#6+q8&Jwxn*#pb9I86kWo^_pRrl$j#4TxlZB+>pKIf*SnN)2',
+    'P9V%&Wlohnzf71;H<uTkBG#l1eH3m1jwr2iW}`8|A*@Yui=QgcgCLHO-_RFq5s9tnE{gV!)Ic&nx',
+    '12TlBNVZ=Kwe8u|DFCLI;_J?t=gjUg}<VDey;h##$es=h04cpMQ`Jtb}dhtO#t<cUK}j}dS+g9^=',
+    'Tj03;6mKFQFm;YMA*}ua5Pv3}RYakdau?iO<ChDrpV(i`D`vQk(7&FioSMN#l1)MBuV}?u>7I-%i',
+    'g-T3TX*FdePXKx7>$SD-^F^`bI<nDcgmGRt(}H%a?#F~pWF^PD~dr{>|XX|MqKZO-BUufT_qQte3',
+    'p)IWp}wmUu8+Q-WC&FuYuufU$eVOHCHItW82l*PPb7vxUJ)VgF=#vsPfl1&?N)i@y>a~-<sosFRg',
+    '1kVSpQX|z72cxpM5TEm$6JQ@epKmFef8T0sYZ>dt{+skj;IbNnS`OT5>r!&FCHuXbQhR;nWXIk;s',
+    'gALIQ~a_T-a&LIvGNDlYsBo{A>y@|Xr)Xi!fiIoXYthzyGp_YO_)5Yl!PH9`Ry>IA~;puGubI%N9',
+    '4K1RxcO!j(ZFxCY^;>yr|SHv!0v8k+I~(8DXZ7*^t2Mb*`q!g3k8P5Nyc=n1k1zcI^(Z%u2RNIX6',
+    '^%D$<hW%aFn!<N<}a@!g;I@l!)o?{t>As5<g1e;^y&qJ@Imwo=cgRnY=1B|Re9`6%U)lZG^pQp0b',
+    '-U61Xf=>+!RBS*9Y6sjW#T_4uWyDp4-+6|^}4zD}h#Lm8QF5;J6F1L;Uc*k<$sgSg`-n5n$MG%Hl',
+    'GErbs{9vSE496<VJodArnSpE--)%}32QeHNYY7$zc}ed()iR3Qnnsqqb&kFqjk1Mhj^&T+44E<U^',
+    'GXsZ>f;o|)@F&-zGhe;v28kisTu;h<@{s3hDUH)SD!YHhsnxrMadmJA~8aSG8Z>Gt6X2^#p(Rxx(',
+    '3=Ry<cNM(qT4|V2xYdLYnfGC@(;7v_&}(F*2VL@wKB@nfIHI_&}!Voam)T+Cvuo^c0SieFCFDqDi',
+    'b_HZ9Bc*yehbb)td(kSZ59>DX~26GcXTQ4A0YNpk;T2bm8^8xbls<PReMMG9ynLF<PsSrKS7S5PN',
+    'J*Y4GcLv$}{U0Kxnv|gjEe+Bq95Ku<zz7Hy42$P8BWs!hpwqY)DcV6(eA!cn*u%E+jS%5F776O*>',
+    '$T2A2<y}B@@hWfn{egGF?VZX%^%lc2hcD=a2n^3E{Aj~`l8F%cmyRHVZ-8A)|BqaN>NLf<NG&AF)',
+    '05uOGpU5xse=s_Yh5~y*gu^2d~^dd(8djrnH|&16iwA&HL$N{QEdw3K-}t|PBk(A>lh7RLDZW&Qy',
+    'xi9djlGa&yXeHE@9p_%FbElwGn?n!DKN>mJ(tGdr&s1&8xAv|7r>!B%J~iM#<B0D8uqq9&poe&{#',
+    'rX>#cmOyh(>%CaQHcB_V}IMN%W51+%SWI@{{_0XBe<fL1lLAEms}3my6<7GUE3h`dUm_if9|y10Y',
+    'zn0KRxCyQ0TxQS4gmZYLCgp^(`f^-YAV*AZOSmUu`AfNYEgME?Drd9Cq0UpGZqO4c^5V_1qQ2P_w',
+    '?e45q6ADNd7%w<V6Xe<`X75swK!1*2srXTkVgP)(!Nb{&J34eY=1~AfyE~&RE>1T^CAdQWn-j8M(',
+    'CF!hI7wb~=8D4Xs&6~3yjMk+$F}_iGLtz_{=dfFHy-Hv_P~MK(ZV&Z^KMU-l!f&4E8Jy4nAC3ymf',
+    'p)c-t3+vqqBgC-Yi!K7!vshVNwC_Q?Ckfd|G;vIvko<whbn;)lexa9ntL1SL1XjnqLgxiI3vnsS%',
+    'ujQp9|LEj+1mE83?rrYC<&6|Lxe!-!EXdxpaTS1g$>;+IiAY1Om=(};XTSA4P7uD?iSmCZ&$#DvR',
+    'W^iAs@L)eZ!b*+{5z*exC8|$&ykop}@#9{@oTJiq9(mXMgu(bX8yIDXh@AX&yj}Zh`^9jh-v#D(;',
+    '1fKo-V9{CR?QnuQLY+rdW@#==>V&vZvHNt!l0E}W_ZWh6gCjJPx^XsVL4aX`Jh5u%51e!0G}gtN&',
+    'xW#j0%<&m$-|ayH`Wj#^P*8)_y_9;kZ3;!Y1s58LFc7-w!-!%ao5z3;2Sf!(@@R>mWhlG#hyPBTc',
+    'kS*+9+`ItIHTn`MaQ%)-WqfoS1??w1B$z^q(8Y>a95P@22Z!ZV_CZ<7d%~ePy#7dSLe9MrCnqm1x',
+    'g!??ZyWW{Q60Bu6Ow#xq~PEo<_lRJ2~{2-4LSPSkz*=|?qfrWq7vp~PFoUu*|SU?Js^^QR#Mk6DI',
+    'Zxz9T9r+JyJN&oU-ls^B=#RyX<38U_7WW_}UsALsd85B-m=-@RC_97czQgk>i0Hgl<)>$*&;VoKo',
+    '?Q8@PB_dF_^W472BLIrVar_U*^j9pFqFQ-3_&MJ{pH+9ar@_ncFH_Q$NeNL|B$PsYQ5zi<o1|@%;',
+    '`GgHYnz?!h0fI0-^-~<6%AoJLc-PtC(TS#!=BvB-9vkhdu=z#V_tk`kNAca(mXT(gX&yY>{$?=zL',
+    '3lt#bQq{{m~6yhM&Y#53Fz*wX|2rMCtpL(wnl2RBaa#^74JVj&lB6W*WsKpw$$E2ktPJwImZbOat',
+    'wzKI&n|zu&ATTmNlIS>R}mc{)<9ocftHxCNSde6puIiFEq82-NKa+gCxLhIGC;lpE7j)=~4BCR0>',
+    'R5>$JE$uHL~O!%w-;L`D}rMYyAchOO4k96q4**;xw53NlhrBx%i%mxF7CssZ03_Kict3Z4kF{d2G',
+    'k>wA}yuv^!d@g0<0*S<%gCdz+z~NXJArjP8bqv4QvrZ4IHWy)l*?>q8!nkkK?zBXCQxpBgB}W-Vp',
+    'a7&}X`a+2>AqSVcRu%WNy=%E##7`(QIFY1fVWRTHkx&~$F&@rz2!vfPk+3k1gEfx{EqE<AovD>uF',
+    '6@7AEC7p7{*vJOvbsPyxW1jc-S!?efiKr!-{QIp5vm10p3P5Z6xKwK8uWemH31H-Z3hF?Nm&U_s2',
+    '!D#+EFIfT`hA?N+<Zc*tGpvT;YSVZ%!_y0FBfi;~@BCc-Ir>>gnIPo#$gk2hSHjNOlYf@JG!tkP}',
+    '54D|pFz=g7J*Dt<&vB3`acKElNOgYPo^)4)f$45iI5T_v}AW*l9NRrEX=?WF??5>4sDChV#5g)_b',
+    'a>qfl{J{Ab8+a{<<y)j!|3F8--SfZdjl`VavE7k#c)ffjgJz7D)xIe%DR^(n^ClPqUmpG}_zHNsa',
+    '|?(`N5IhaEL@b+rjbgjKPovb<(=^4RohzlK1z*ITo}6uBII;^aC9GFb{{fPJsYbZiH-4ur0vso<(',
+    'iedi=yif1+hCI%u8Aq&n)tVq+C?CrX25Qm>X#%lk_M5ihE#Li|yC7B0HUY+PkG2Y5+-ccof2m2Gg',
+    'q!04M87$U%AUxk8-Gy7as=DJp<@G@SsB!v+4ijTgN8ZQ-#{HP|Vp`^;EvudeTF_UQ!zs2DNmY5A6',
+    '*={0ia?FZ^aT}pjIfwh|qtrcX+y3ro(PVEes4%X4IHVH6>B%zKr;8e2VmWR}(A++`T+SLiAW8)78',
+    'B7fk^I$wHbs;7d@09?6UE&~1X=jXkwnSBwR_7MR$$cuRgN>%?`@Aqp`*;XEp^%p4LHa}t<m3?tnL',
+    'UMLjNM@7@EZ#lk){kY2Wk2ac*M<z=fTeA={$IF(6NDsgW*crfLOb{m(R-64y=*BPAcn0mq*@KW_1',
+    '%hD;1^@dbO`!$(DjI-o_wxgP7EMw5K#_3ZD=wDoEdF>*%|;+u$_c3;MBhCFZRaVfIu~jFcJvjgX(',
+    'du6$2~pZFovmu=tPj3BLxp%!tvA><^Hu&w@zcI#{#VNXU|-T}#oVGb2!<ocZS;hti2_okaOsn{#3',
+    '(+1?K+hE%Vp(aA3qP&%|!AgC(2+HBaKlbClE7PR$uf5Nx5jaFHTQm%=?^!QV8U`xiGYE$4GgARMM',
+    '5QK={>ZZKLmP2y_^<{6yPyk?{MRywnWCqsjyqayI7c?1hgROommS#X%yHepeAPG)c8at%M0N&RR3',
+    'leDo>KPR-G+{gCKcm~97tMM!B2JOTm<W*Io6G0)eG4EVjWb_qz-Gv6h^7xN)u>G;&_{&Puo){IdO',
+    '%u2Rg)*;+O=bb5ml@i5Vx-Bo8^+TFF5wZ`LKolYvo0}_;z+YPna($#dr_6QNnezU)S?-+lJF1si8',
+    'cQjncZ^;ZIv}>HYmQqJU=P%cEDs#8u|1!ia||N;HWKk0h3<#-!Zz$dTasPeqDBBbh`;^g;d122RY',
+    ';03O}p1kmUN(D5fXJK@N%2$vhmJ5S1*xC=_2GU>vM#G`eZS0+!UN&uX$ON6>>h+2DU?k_8^d((vK',
+    '>G>{LtmO`(>8sZhwz1Og3ZutGX#<EjyW21_&BtjE3hOe(SGp7$N70*sw7?lt79KoiC**YDTbMeZM',
+    'u7dE&Sb%XC&^sivF0nS?d)na*Svy&qtij&#MHf0i6o&f8nU-9FM@oymB$Xp_7lwW+|k*lNFP{H<L',
+    '{E7!03%bqJUN$vT21mX!zb1L@(%!ZSDI@s?G?0Q@=rEfo+DP$L{#lq<J8hCLe?|F%C+y@0W;c>&b',
+    'sQOz-t<5NbdyFfyc0-&N2$07%j(yDy$8i;?R$Se)!hsrwupHISI$V&D38m>cVPH>cSJotC_^o-Op',
+    'Eur9r0oe$9aF3nbI#wo<9lHRdfx8nw3bST69YXsKiD=%wF={uv2ee}%WXWBG5g_AK31`PrcaD4`;',
+    '=70^uC@}6BA^6y4!F`(?U@9j_nDTWt#S0V~NtW&IgGw~YueZ23qx^N#V|Oga4gM5d$nQFQ@psU29',
+    '}7f-`*5>^w{Km{KQbm_D23*D!WJ9?aCF#cZsthpKR0)bN=-6cM4*+VzVBL7m$|NuXTdww8axng+F',
+    'wUZ$GV{j3}pQQ2}T6D`st<C)Mi@d2&bK>dD7pi^=x(XMTkygf(uJFX~(~Xl4J=U`OZog_|nmD2$g',
+    'calh%7Q@n8kf*BZDwDGA7`fyK1t31a2MCM=u@0<AYkYwAOnsq%iEa?DPtHl2pk!?+#v0f^O==WHa',
+    '~!RYa@&-$3RJL^uu7J+&IQzllgI6RQqK<PR$4P02h(~p7^LC{95G_Lr4SJPi2L>Ad12{p*|+K|Iy',
+    '7iU)Z^FnVzXHA5NUyrS6b;60n>$-5HcvM7f8W}B$_}JN^OU-Js5>i6zpCt*EDb)km2EC?2^f6WxU',
+    'iH`p8rn#tp9TY6K_CD`h-M>9cb%`rW%xDV6sPI<PZf{tNU=$yud2S@!eokf9N5pdfQ3~(as1IFuX',
+    ')CW_^N&8YY(>CSs;z}9yH2nF5~MDxEUZEFW;*$bGU%ZDFGu7n5`YI@$flsoU#h=_`G4FDsZ6g$$>',
+    'L#2zsWwf*ICLS}M<&=r5+$olVGvfh;C#7at*<lD^<%x4l*eK03+_t42(AVmByN+v9MTQkrXHO~y;',
+    '1hbHhe+dlvxUaIXs*y46}@o{W&uipZFxu=>r4kXU5JpESZkv6rOk)O;DAHH1WxS$U;M$9R(kV@1`',
+    'QDwU6>$p}zu1;ULpR`6&u#8W6zVcpdnWB~TJO%w^v<N@-rSwzU;@nmL=R<FAEQ!R=R6d4YJI9>xV',
+    'dfLVr-$!7a`Rc1FN4=gS<jJ_E^QeEhF5<eCXs;L@#ppuU)Z!d6P5bk<~gKbP0$Aw&uOvhE4Vd8yX',
+    'cht<YZo+QKw9<^Lm=2!Q+Hp$gRP^Ov1&WR_$=(!Y?G3R|{3|P0Gu-!nTI=UJZ<UZ9CDxdWO7~qN<',
+    'F?k%sGOLnMyZ_SEBfdxPvMw)N-|90~VV1A#K}spW`(8L|o9Z}$XO_I)O~Y8$i;Rp35MbiF~%0IB&',
+    '<0i^m`G38C--<2BP1;Yz_zOURqG!1OGPc~6ulzh!uV<sa(h2rO^+B(r=aYutWO3YEDkSjDdFIU3U',
+    'OOrS((K~ozQdzBlVZCE_52iix$GBd@`%0wUl?G~ieH<p^lHMVS6Nih57fBwNYx#y*z}k=f)R`mNJ',
+    'u^l?hK9yNFdlwn9~7b&Y};;fFx5d@F(FP#MKq-=f+_7cO;V(UXw5lW?SUk^;Dy8^Jy6iuqQ|8&{%',
+    'fA!OyKW{N-e&@MCiz&F!%q|GTlZQtxph1fzY96mlS6o+BWX0=vijyMdwHjdlNeK0S=k86dpj)_K|',
+    'fQM;nv_u+G!y#0#n29(v{?6Kcd7fc*;fH?@UxZhyFycNUql)f-e#q`-;WDqlk@RD>adcf6U1o#Gz',
+    'S4^Icuw^EJEa1Ol4&!B-eD^F-$Ub>baP)xl<_~KHXKI!`Nwl&my`5eD<lp@&H)t+bCkDl7b5U;-;',
+    '@@3nzF+k%+W7PC7*+RV~8c5RI$j*kY)q5yTLf*SQpI96+9gB~Gb)+22ImrbGT38E(uKIc4BRB>*q',
+    '6R~iMoDG)T!M57^7+eN5FnZfMNQFWmooZbxUJaJbU-{X^FW&|xc?Yt?Z#RRbVkd+&(W}3g`fV<z`',
+    '}&HQc_F>bPt!<u|?;tdB^FRCS+CHBJ9=a_SJ+1?$WQy%k$kQDuIog;pUOE!v#RbDh;FA<A4zHLKs',
+    '|taoS4VwVOw?QIv32!1NCx@ilg@+~5N2gL%+vSZ0}H0n^*_WkUD4Jf}>!9&cBn+~wNb-QYXCP|6+',
+    'IANH?1>iT=RTk6hc_8=)99*lcx<2#|AgT08y=sp-wa0uKRBdCa-kpOMwi8~<f^0_=h7juo{rcS`p',
+    'An>pJDHIHqhZ!q*(Quu5u{;R?&&^a;awkZ@fBXOp0?E+3XSPXJ!{@sft+cGU_0d_!J8s}XQ^1I0n',
+    'r4D2Sktu1bhQ{0K~3y))DoADTgO8XR!eMrw@I^69QDyJ-{=shzFb>N9Kj$K'
     )
-    if ASSETS_DIR.is_dir():
-        for name in asset_names:
-            p = ASSETS_DIR / name
-            if p.is_file():
-                h.update(p.name.encode("utf-8"))
-                h.update(p.read_bytes())
-    return h.hexdigest()
-
-def inspect_cached_bundle(filename: str) -> str:
-
-    out_dir = script_out_dir(filename)
-    orig_js = out_dir / "original.js"
-    meta_file = out_dir / "_meta.json"
-
-    if not orig_js.exists() or orig_js.stat().st_size == 0:
-        if out_dir.exists() and not meta_file.exists():
-            print(f"    [!] Corrupted/incomplete dir for {filename}. Cleaning up for retry...")
-            shutil.rmtree(out_dir, ignore_errors=True)
-        return "download"
-
-    if not meta_file.exists():
-        print(f"    [!] Missing _meta.json for {filename} — preserving {orig_js.name} and re-patching.")
-        return "repatch"
-
-    try:
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        current_ep_sha = _engine_port_sha256()
-        cached_ep_sha  = meta.get("engine_port_sha256")
-        status = meta.get("status", "ok")
-
-        if status == "patch_failed":
-            if current_ep_sha and current_ep_sha != cached_ep_sha:
-                print(f"    [!] engine_port.py updated since failed patch for {filename} — preserving {orig_js.name} and retrying.")
-                return "repatch"
-            err = meta.get("error") or "unknown error"
-            print(f"    [!] Cached {filename} marked patch_failed ({err}) — original.js preserved; waiting for engine_port.py update.")
-            return "patch_failed"
-
-        modded_name = meta.get("modded_file")
-        modded_path = (out_dir / modded_name) if modded_name else None
-        if not modded_path or not modded_path.exists() or modded_path.stat().st_size == 0:
-            print(f"    [!] Previous run for {filename} did not complete patching — re-patching cached {orig_js.name}.")
-            return "repatch"
-
-        if current_ep_sha and current_ep_sha != cached_ep_sha:
-            print(f"    [!] engine_port.py changed since last run — preserving {orig_js.name} and re-patching {filename}.")
-            return "repatch"
-
-        if not FULL_JS.exists():
-            print(f"    [!] {FULL_JS.name} missing — restoring from cached {filename}.")
-            publish_full(modded_path)
-    except Exception as exc:
-        print(f"    [!] Corrupt _meta.json for {filename} ({exc}) — preserving {orig_js.name} and re-patching.")
-        return "repatch"
-
-    return "up_to_date"
-
-def fetch_page(url: str) -> str:
-    resp = HTTP_SESSION.get(url, timeout=REQUEST_TIMEOUT)
-    resp.raise_for_status()
-    return resp.text
-
-def fetch_page_conditional(url: str) -> tuple[str, bool]:
-
-    cache = _load_json_safe(PAGE_CACHE_FILE) or {}
-    req_headers: dict[str, str] = {}
-    if cache.get("url") == url and cache.get("html"):
-        if cache.get("etag"):
-            req_headers["If-None-Match"] = cache["etag"]
-        if cache.get("last_modified"):
-            req_headers["If-Modified-Since"] = cache["last_modified"]
-
-    resp = HTTP_SESSION.get(url, headers=req_headers or None, timeout=REQUEST_TIMEOUT)
-    if resp.status_code == 304 and cache.get("html"):
-        return str(cache["html"]), True
-    resp.raise_for_status()
-
-    html = resp.text
-    _write_json_atomic(
-        PAGE_CACHE_FILE,
-        {
-            "url": url,
-            "etag": resp.headers.get("ETag") or "",
-            "last_modified": resp.headers.get("Last-Modified") or "",
-            "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "html": html,
-        },
-    )
-    return html, False
-
-MIN_BUNDLE_SIZE = 50_000
-
-def _probe_js_size(url: str) -> int | None:
-
-    try:
-        r = HTTP_SESSION.get(
-            url,
-            headers={"Range": "bytes=0-1023"},
-            timeout=REQUEST_TIMEOUT,
-        )
-        if r.status_code >= 400:
-            return None
-        cr = r.headers.get("Content-Range", "")
-        if cr and "/" in cr:
-            total_part = cr.split("/")[-1].strip()
-            if total_part.isdigit():
-                return int(total_part)
-        return len(r.content)
-    except Exception:
-        pass
-
-    return None
-
-def extract_asset_graph(html: str, base_url: str) -> tuple[str | None, list[str]]:
-
-    soup = BeautifulSoup(html, "html.parser")
-    seen: set[str] = set()
-    candidates: list[str] = []
-
-    def add(url: str) -> None:
-        url = url.split("?")[0]
-        if url not in seen and url.endswith(".js") and "/packages/" not in url:
-            seen.add(url)
-            candidates.append(url)
-
-    for tag in soup.find_all("script", src=True):
-        if tag.get("type") == "module":
-            add(urljoin(base_url, tag["src"]))
-
-    for tag in soup.find_all("link", rel=True):
-        if "modulepreload" in tag.get("rel", []):
-            href = tag.get("href", "")
-            if href.endswith(".js"):
-                add(urljoin(base_url, href))
-
-    if not candidates:
-        return None, []
-
-    best_url: str | None = None
-    max_size: int = -1
-
-    for url in candidates:
-        name = url.split("/")[-1]
-        size = _probe_js_size(url)
-        if size is None:
-            print(f"    Skipping {name} (size probe failed)")
-            continue
-        if size < MIN_BUNDLE_SIZE:
-            print(f"    Skipping {name} ({size:,} bytes, too small)")
-            continue
-        print(f"    Candidate: {name} ({size:,} bytes)")
-        if size > max_size:
-            max_size = size
-            best_url = url
-
-    aux_chunks = [u for u in candidates if u != best_url]
-    return best_url, aux_chunks
-
-def extract_main_js_url(html: str, base_url: str) -> str | None:
-
-    main_url, _ = extract_asset_graph(html, base_url)
-    return main_url
-
-_CHUNK_IMPORT_RE = re.compile(
-    r'''(?:import\s*(?:[^;"'()]*?\bfrom\s*)?|export\s+[^;"']*?\bfrom\s*|import\s*\(\s*)(["'])([^"'\r\n]+\.js)\1'''
-)
-_VITE_MAPDEPS_RE = re.compile(r'__vite__mapDeps(?:\s*\(\s*|\s*=\s*[^;{}]*?)\[([^\]]*)\]')
-_QUOTED_JS_RE = re.compile(r'''(["'])([^"'\r\n]+\.js)\1''')
-
-def _discover_bundle_chunks(entry_text: str, entry_url: str) -> list[str]:
-
-    parsed = urlparse(entry_url)
-    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else TARGET_URL
-    urls: list[str] = []
-    seen: set[str] = {entry_url.split("?")[0]}
-
-    def _add_spec(spec: str) -> None:
-        if "/packages/" in spec:
-            return
-        if spec.startswith("http://") or spec.startswith("https://"):
-            sp = urlparse(spec)
-            if parsed.netloc and sp.netloc != parsed.netloc:
-                return
-            u = spec.split("?")[0]
-        elif spec.startswith("./c/") or spec.startswith("c/"):
-            clean = spec[2:] if spec.startswith("./") else spec
-            u = urljoin(origin, clean).split("?")[0]
-        elif spec.startswith("./") or spec.startswith("../") or spec.startswith("/"):
-            u = urljoin(entry_url, spec).split("?")[0]
-        else:
-            return
-        if u.endswith(".js") and "/c/" in u and "/packages/" not in u and u not in seen:
-            seen.add(u)
-            urls.append(u)
-
-    for m in _CHUNK_IMPORT_RE.finditer(entry_text):
-        _add_spec(m.group(2))
-
-    for md in _VITE_MAPDEPS_RE.finditer(entry_text):
-        for q in _QUOTED_JS_RE.finditer(md.group(1)):
-            _add_spec(q.group(2))
-
-    return urls
-
-def _download_chunks(chunk_urls: list[str], out_dir: Path, entry_url: str) -> list[str]:
-
-    entry_clean = entry_url.split("?")[0]
-    chunks_dir = out_dir / "chunks"
-    saved: list[str] = []
-    seen_urls: set[str] = {entry_clean}
-
-    for raw_url in chunk_urls:
-        url = raw_url.split("?")[0]
-        if url in seen_urls or "/packages/" in url or not url.endswith(".js"):
-            continue
-        seen_urls.add(url)
-        name = Path(urlparse(url).path).name
-        if not name:
-            continue
-        chunks_dir.mkdir(parents=True, exist_ok=True)
-        dest = chunks_dir / name
-        if dest.exists() and dest.stat().st_size > 0:
-            saved.append(name)
-            continue
-        try:
-            r = HTTP_SESSION.get(url, timeout=REQUEST_TIMEOUT)
-            if r.status_code < 400 and r.content:
-                tmp = dest.with_suffix(".js.tmp")
-                tmp.write_bytes(r.content)
-                os.replace(tmp, dest)
-                saved.append(name)
-        except Exception as exc:
-            print(f"    [!] Chunk download skipped ({name}: {exc})")
-
-    return saved
-
-def run_auto_port(
-    out_dir: Path,
-    bundle_url: str | None = None,
-    chunks_dir: Path | None = None,
-    version: str | None = None,
-    skip_runtime: bool = False,
-) -> Path | None:
-
-    if not AUTO_PORT_SCRIPT.exists():
-        print(f"    [!] engine_port.py missing ({AUTO_PORT_SCRIPT}) — skipping auto patcher")
-        return None
-
-    orig = out_dir / "original.js"
-    if not orig.exists():
-        print("    [!] original.js missing — cannot patch")
-        return None
-
-    tmp_out = out_dir / "_autoport_tmp.js"
-    json_report_path = out_dir / "_autoport_report.json"
-    cmd = [
-        sys.executable,
-        "-u",
-        str(AUTO_PORT_SCRIPT),
-        str(orig),
-        "-o",
-        str(tmp_out),
-        "--quiet-report",
-        "--json-report",
-        str(json_report_path),
-    ]
-    if version:
-        cmd.extend(["--version", version])
-    if skip_runtime or os.environ.get("XENO_SKIP_RUNTIME", "").strip() in ("1", "true", "yes"):
-        cmd.append("--skip-runtime")
-    if bundle_url:
-        cmd.extend(["--bundle-url", bundle_url])
-    if chunks_dir and chunks_dir.is_dir() and any(chunks_dir.glob("*.js")):
-        cmd.extend(["--chunks-dir", str(chunks_dir)])
-    print(f"    Auto-patching mope.io: {orig.name}")
-
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-
-    started = time.monotonic()
-    last_status = started
-    timed_out = False
-    captured_lines: list[str] = []
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        cwd=str(out_dir),
-        env=env,
-    )
-
-    line_queue: queue.Queue[str | None] = queue.Queue()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for raw_line in proc.stdout:
-                line_queue.put(raw_line)
-        finally:
-            line_queue.put(None)
-
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-
-    eof = False
-    while not eof:
-        try:
-            item = line_queue.get(timeout=0.25)
-            if item is None:
-                eof = True
-            else:
-                line = item.rstrip("\r\n")
-                captured_lines.append(line)
-                print(f"      {line}", flush=True)
-        except queue.Empty:
-            pass
-
-        now = time.monotonic()
-        if not eof and proc.poll() is None:
-            if now - last_status >= AUTO_PORT_STATUS_SECONDS:
-                print(f"      [auto-port still running: {now - started:.0f}s]", flush=True)
-                last_status = now
-            if now - started >= AUTO_PORT_TIMEOUT:
-                proc.kill()
-                proc.wait()
-                timed_out = True
-                break
-
-    t.join(timeout=2.0)
-    if proc.poll() is None:
-        proc.wait()
-
-    if timed_out:
-        print(f"    [!] engine_port.py: Timeout after {AUTO_PORT_TIMEOUT}s")
-        tmp_out.unlink(missing_ok=True)
-        return None
-
-    if proc.returncode != 0:
-        print(f"    [!] engine_port.py failed with exit code {proc.returncode}")
-        tmp_out.unlink(missing_ok=True)
-        return None
-
-    if not tmp_out.exists() or tmp_out.stat().st_size == 0:
-        print("    [!] engine_port.py produced no output")
-        tmp_out.unlink(missing_ok=True)
-        return None
-
-    patched = out_dir / "mope_full.js"
-    os.replace(str(tmp_out), str(patched))
-    publish_full(patched)
-    print(f"    Ready (xeno mod applied): {patched} ({patched.stat().st_size:,} bytes)")
-    return patched
-
-def publish_full(client: Path) -> None:
-    tmp = FULL_JS.with_suffix(".js.tmp")
-    shutil.copyfile(client, tmp)
-    os.replace(tmp, FULL_JS)
-    print(f"    mope_full.js updated: {FULL_JS} ({FULL_JS.stat().st_size:,} bytes)")
-
-_EXT_DIR_VERSION_RE = re.compile(r"^Xeno\s+Modpack\s+(\d+(?:\.\d+){1,3})$", re.IGNORECASE)
-
-def _parse_version_tuple(raw: str | None) -> tuple[int, int, int] | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    s = raw.strip().lstrip("vV")
-    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", s)
-    if not m:
-        return None
-    try:
-        major = int(m.group(1))
-        minor = int(m.group(2)) if m.group(2) is not None else 0
-        patch = int(m.group(3)) if m.group(3) is not None else 0
-        return (major, minor, patch)
-    except ValueError:
-        return None
-
-def _bump_version(ver: tuple[int, int, int], raw: str | None = None) -> str:
-    parts = [p for p in (raw or "").strip().lstrip("vV").split(".") if p]
-    if len(parts) >= 3 and ver[2] > 0:
-        return f"{ver[0]}.{ver[1]}.{ver[2] + 1}"
-    return f"{ver[0]}.{ver[1] + 1}"
-
-def _discover_latest_extension() -> tuple[tuple[int, int, int] | None, str | None, Path | None]:
-    best_ver: tuple[int, int, int] | None = None
-    best_raw: str | None = None
-    best_dir: Path | None = None
-
-    def _consider(raw_ver: str | None, d: Path | None) -> None:
-        nonlocal best_ver, best_raw, best_dir
-        ver = _parse_version_tuple(raw_ver)
-        if ver is not None and (best_ver is None or ver > best_ver):
-            best_ver = ver
-            best_raw = (raw_ver or "").strip().lstrip("vV")
-            best_dir = d
-
-    ver_json = _load_json_safe(VERSION_FILE)
-    if ver_json and ver_json.get("version"):
-        _consider(str(ver_json["version"]), EXTENSION_DIR if EXTENSION_DIR.is_dir() else None)
-
-    if (EXTENSION_DIR / "manifest.json").is_file():
-        m_data = _load_json_safe(EXTENSION_DIR / "manifest.json")
-        if m_data and m_data.get("version"):
-            _consider(str(m_data["version"]), EXTENSION_DIR)
-
-    ext_state = _load_json_safe(EXTENSION_STATE_FILE) or {}
-    if ext_state.get("last_version"):
-        _consider(str(ext_state["last_version"]), EXTENSION_DIR if EXTENSION_DIR.is_dir() else None)
-
-    if BASE_DIR.is_dir():
-        for entry in BASE_DIR.iterdir():
-            if not entry.is_dir():
-                continue
-            m = _EXT_DIR_VERSION_RE.match(entry.name.strip())
-            if not m:
-                continue
-            raw_v = m.group(1)
-            manifest_path = entry / "manifest.json"
-            manifest_data = _load_json_safe(manifest_path) if manifest_path.is_file() else None
-            if manifest_data and manifest_data.get("version"):
-                mv = _parse_version_tuple(str(manifest_data["version"]))
-                dv = _parse_version_tuple(raw_v)
-                if mv is not None and (dv is None or mv > dv):
-                    raw_v = str(manifest_data["version"])
-            _consider(raw_v, entry)
-
-    return best_ver, best_raw, best_dir
-
-def _compute_next_version() -> tuple[str | None, str]:
-    best_ver, best_raw, _ = _discover_latest_extension()
-    default_ver = _parse_version_tuple(DEFAULT_BASE_VERSION) or (8, 2, 0)
-    if best_ver is None or best_ver < default_ver:
-        return best_raw, DEFAULT_BASE_VERSION
-    return best_raw, _bump_version(best_ver, best_raw)
-
-_DEFAULT_ICON_PNG_B64 = (
-    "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"
-)
-
-def _build_fallback_icon_png(size: int = 128) -> bytes:
-
-    if size == 128:
-        try:
-            data = base64.b64decode(_DEFAULT_ICON_PNG_B64)
-            if data.startswith(b"\x89PNG\r\n\x1a\n"):
-                return data
-        except Exception:
-            pass
-    raw = bytearray()
-    center = (size - 1) / 2.0
-    arm_half = size * 0.34
-    thick = max(4.0, size * 0.085)
-    for y in range(size):
-        raw.append(0)
-        dy = y - center
-        for x in range(size):
-            dx = x - center
-            in_box = abs(dx) <= arm_half and abs(dy) <= arm_half
-            on_x = in_box and (abs(dx - dy) <= thick or abs(dx + dy) <= thick)
-            if on_x:
-                raw.extend((229, 229, 229, 255))
-            else:
-                raw.extend((0, 0, 0, 255))
-
-    def _chunk(ctype: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-    idat = zlib.compress(bytes(raw), level=9)
-    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
-
-def _find_extension_icon_bytes(template_dir: Path | None) -> bytes:
-    candidates: list[Path] = [BASE_DIR / "icon.png"]
-    for p in sorted(BASE_DIR.glob("icon*.png")):
-        if p not in candidates:
-            candidates.append(p)
-    if template_dir and template_dir.is_dir():
-        candidates.append(template_dir / "icon.png")
-    for cand in candidates:
-        try:
-            if cand.is_file() and cand.stat().st_size > 0:
-                data = cand.read_bytes()
-                if data.startswith(b"\x89PNG\r\n\x1a\n"):
-                    return data
-        except Exception:
-            pass
-    return _build_fallback_icon_png(128)
-
-def _resolve_bundle_url_filter(bundle_url: str | None, filename: str | None) -> str:
-    if bundle_url:
-        path = urlparse(bundle_url).path.lstrip("/")
-        if path:
-            return f"||mope.io/{path}"
-    if filename:
-        clean_name = Path(filename).name
-        if clean_name.startswith("index-"):
-            return f"||mope.io/{clean_name}"
-        return f"||mope.io/c/{clean_name}"
-    return "||mope.io/c/*.js"
-
-def generate_extension_folder(
-    patched_js: Path,
-    bundle_url: str | None = None,
-    filename: str | None = None,
-    version: str | None = None,
-    previous_version: str | None = None,
-    orig_sha256: str | None = None,
-) -> Path:
-
-    if not patched_js.is_file() or patched_js.stat().st_size == 0:
-        raise FileNotFoundError(f"Patched bundle missing or empty: {patched_js}")
-
-    _, prev_raw, template_dir = _discover_latest_extension()
-    if version:
-        next_ver = version.strip().lstrip("vV")
-    else:
-        _, next_ver = _compute_next_version()
-
-    ext_dir = EXTENSION_DIR
-    ext_dir.mkdir(parents=True, exist_ok=True)
-
-    matches = list(DEFAULT_MOPE_MATCHES)
-    if template_dir and (template_dir / "manifest.json").is_file():
-        tpl_manifest = _load_json_safe(template_dir / "manifest.json")
-        if tpl_manifest and isinstance(tpl_manifest.get("host_permissions"), list):
-            extra = [
-                h for h in tpl_manifest["host_permissions"]
-                if isinstance(h, str)
-                and h.startswith("https://")
-                and "mope.io" in h
-                and "s3.mope.io" not in h
-                and "api.mope.io" not in h
-            ]
-            if extra:
-                seen_m = set(matches)
-                for h in extra:
-                    if h not in seen_m:
-                        seen_m.add(h)
-                        matches.append(h)
-
-    host_perms = list(matches)
-    for extra_host in (
-        "https://s3.mope.io/*",
-        "https://api.mope.io/*",
-        "https://raw.githubusercontent.com/*",
-        "https://cdn.jsdelivr.net/*",
-    ):
-        if extra_host not in host_perms:
-            host_perms.append(extra_host)
-
-    manifest = {
-        "manifest_version": 3,
-        "name": EXTENSION_PREFIX,
-        "version": next_ver,
-        "description": f"{EXTENSION_PREFIX} — Auto-updating Mope.io client fetched from GitHub",
-        "icons": {
-            "16": "icon.png",
-            "32": "icon.png",
-            "48": "icon.png",
-            "128": "icon.png",
-        },
-        "action": {
-            "default_title": f"{EXTENSION_PREFIX} {next_ver}",
-            "default_icon": "icon.png",
-        },
-        "permissions": [
-            "declarativeNetRequest",
-            "storage",
-            "unlimitedStorage",
-            "alarms",
-        ],
-        "host_permissions": host_perms,
-        "background": {
-            "service_worker": "background.js",
-        },
-        "web_accessible_resources": [
-            {
-                "resources": ["loader.js"],
-                "matches": matches,
-            }
-        ],
-        "declarative_net_request": {
-            "rule_resources": [
-                {
-                    "id": "ruleset_1",
-                    "enabled": True,
-                    "path": "rules.json",
-                }
-            ]
-        },
-        "content_scripts": [
-            {
-                "matches": matches,
-                "js": ["inject.js"],
-                "run_at": "document_start",
-            }
-        ],
-    }
-
-    url_filter = _resolve_bundle_url_filter(bundle_url, filename)
-    rules: list[dict] = [
-        {
-            "id": 1,
-            "priority": 1,
-            "action": {
-                "type": "redirect",
-                "redirect": {
-                    "extensionPath": "/loader.js",
-                },
-            },
-            "condition": {
-                "regexFilter": r"^https://(?:www\.|v2\.|beta-us\.)?mope\.io/(?:c/)?index-[^/?#]+\.js(?:\?.*)?$",
-                "resourceTypes": [
-                    "script",
-                ],
-            },
-        }
-    ]
-    if url_filter and url_filter != "||mope.io/c/*.js":
-        rules.append(
-            {
-                "id": 2,
-                "priority": 2,
-                "action": {
-                    "type": "redirect",
-                    "redirect": {
-                        "extensionPath": "/loader.js",
-                    },
-                },
-                "condition": {
-                    "urlFilter": url_filter,
-                    "resourceTypes": [
-                        "script",
-                    ],
-                },
-            }
-        )
-
-    background_js = (
-        f"const GITHUB_OWNER = '{GITHUB_OWNER}';\n"
-        f"const GITHUB_REPO = '{GITHUB_REPO}';\n"
-        f"const GITHUB_BRANCH = '{GITHUB_BRANCH}';\n"
-        "const RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}`;\n"
-        "const CDN_BASE = `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@${GITHUB_BRANCH}`;\n"
-        "const STORAGE_KEY = 'xeno_github_client_cache_v1';\n"
-        "const DYNAMIC_RULE_ID = 100;\n"
-        "const VERSION_CHECK_TTL_MS = 15000;\n\n"
-        "const _probeCache = new Map();\n"
-        "let _inflightClientPromise = null;\n\n"
-        "async function _fetchTextWithFallback(relPath) {\n"
-        "  const bust = `t=${Date.now()}`;\n"
-        "  const urls = [\n"
-        "    `${RAW_BASE}/${relPath}?${bust}`,\n"
-        "    `${CDN_BASE}/${relPath}?${bust}`,\n"
-        "  ];\n"
-        "  let lastErr = null;\n"
-        "  for (const url of urls) {\n"
-        "    try {\n"
-        "      const res = await fetch(url, { cache: 'no-store' });\n"
-        "      if (res && res.ok) return await res.text();\n"
-        "      lastErr = new Error(`HTTP ${res ? res.status : 0} from ${url}`);\n"
-        "    } catch (err) {\n"
-        "      lastErr = err;\n"
-        "    }\n"
-        "  }\n"
-        "  throw lastErr || new Error(`Failed to fetch ${relPath}`);\n"
-        "}\n\n"
-        "async function _syncDynamicBundleRule(urlFilter) {\n"
-        "  if (!urlFilter || typeof urlFilter !== 'string') return;\n"
-        "  const trimmed = urlFilter.trim();\n"
-        "  if (!trimmed || trimmed === '||mope.io/c/*.js') return;\n"
-        "  try {\n"
-        "    await chrome.declarativeNetRequest.updateDynamicRules({\n"
-        "      removeRuleIds: [DYNAMIC_RULE_ID],\n"
-        "      addRules: [{\n"
-        "        id: DYNAMIC_RULE_ID,\n"
-        "        priority: 2,\n"
-        "        action: { type: 'redirect', redirect: { extensionPath: '/loader.js' } },\n"
-        "        condition: { urlFilter: trimmed, resourceTypes: ['script'] },\n"
-        "      }],\n"
-        "    });\n"
-        "  } catch (e) {}\n"
-        "}\n\n"
-        "async function _loadCachedClient() {\n"
-        "  try {\n"
-        "    const data = await chrome.storage.local.get(STORAGE_KEY);\n"
-        "    const entry = data && data[STORAGE_KEY];\n"
-        "    return entry && typeof entry === 'object' ? entry : null;\n"
-        "  } catch (e) { return null; }\n"
-        "}\n\n"
-        "async function _saveCachedClient(entry) {\n"
-        "  try { await chrome.storage.local.set({ [STORAGE_KEY]: entry }); } catch (e) {}\n"
-        "}\n\n"
-        "async function _ensureLatestClient(forceCheck = false) {\n"
-        "  if (_inflightClientPromise) return _inflightClientPromise;\n"
-        "  _inflightClientPromise = (async () => {\n"
-        "    const cached = await _loadCachedClient();\n"
-        "    const now = Date.now();\n"
-        "    if (!forceCheck && cached && typeof cached.code === 'string' && cached.code.length > 0 && cached.checkedAt && now - cached.checkedAt < VERSION_CHECK_TTL_MS) {\n"
-        "      return { ok: true, code: cached.code, version: cached.version || 'latest', source: 'cache' };\n"
-        "    }\n"
-        "    try {\n"
-        "      const metaRaw = await _fetchTextWithFallback('version.json');\n"
-        "      const meta = JSON.parse(metaRaw);\n"
-        "      const remoteVer = typeof meta.version === 'string' ? meta.version : '';\n"
-        "      const remoteSha = typeof meta.sha256_client === 'string' ? meta.sha256_client : '';\n"
-        "      const remoteFilter = typeof meta.url_filter === 'string' ? meta.url_filter : '';\n"
-        "      if (remoteFilter) await _syncDynamicBundleRule(remoteFilter);\n"
-        "      const cacheMatches = cached && typeof cached.code === 'string' && cached.code.length > 0 && ((remoteSha && cached.sha256_client === remoteSha) || (!remoteSha && remoteVer && cached.version === remoteVer));\n"
-        "      if (cacheMatches) {\n"
-        "        await _saveCachedClient(Object.assign({}, cached, { checkedAt: now, url_filter: remoteFilter || cached.url_filter || '' }));\n"
-        "        return { ok: true, code: cached.code, version: remoteVer || cached.version || 'latest', source: 'cache-verified' };\n"
-        "      }\n"
-        "      const code = await _fetchTextWithFallback('mope_full.js');\n"
-        "      if (!code || code.length < 1000) throw new Error('Fetched mope_full.js was empty or invalid');\n"
-        "      const nextEntry = { version: remoteVer || 'latest', sha256_client: remoteSha, url_filter: remoteFilter, bundle_url: meta.bundle_url || '', code, checkedAt: now, updatedAt: now };\n"
-        "      await _saveCachedClient(nextEntry);\n"
-        "      try { chrome.action.setTitle({ title: remoteVer ? `Xeno Modpack ${remoteVer}` : 'Xeno Modpack' }); } catch (e) {}\n"
-        "      return { ok: true, code, version: nextEntry.version, source: 'github' };\n"
-        "    } catch (err) {\n"
-        "      if (cached && typeof cached.code === 'string' && cached.code.length > 0) {\n"
-        "        return { ok: true, code: cached.code, version: cached.version || 'cached', source: 'offline-cache' };\n"
-        "      }\n"
-        "      return { ok: false, error: err && err.message ? err.message : String(err) };\n"
-        "    }\n"
-        "  })().finally(() => { _inflightClientPromise = null; });\n"
-        "  return _inflightClientPromise;\n"
-        "}\n\n"
-        "try {\n"
-        "  chrome.alarms.create('xeno_github_sync', { periodInMinutes: 5 });\n"
-        "  chrome.alarms.onAlarm.addListener((alarm) => { if (alarm && alarm.name === 'xeno_github_sync') _ensureLatestClient(true); });\n"
-        "} catch (e) {}\n"
-        "chrome.runtime.onInstalled.addListener(() => { _ensureLatestClient(true); });\n"
-        "chrome.runtime.onStartup.addListener(() => { _ensureLatestClient(true); });\n\n"
-        "chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {\n"
-        "  if (!msg || typeof msg !== 'object') return false;\n"
-        "  if (msg.type === 'xeno_warmup') {\n"
-        "    _ensureLatestClient(false).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));\n"
-        "    return true;\n"
-        "  }\n"
-        "  if (msg.type === 'xeno_get_client') {\n"
-        "    _ensureLatestClient(!!msg.force).then((res) => sendResponse(res)).catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));\n"
-        "    return true;\n"
-        "  }\n"
-        "  if (msg.type === 'xeno_probe' && typeof msg.url === 'string') {\n"
-        "    const u = msg.url;\n"
-        "    if (!u.startsWith('https://s3.mope.io/') && !/^https:\\/\\/api\\.mope\\.io\\/inventory\\/skins\\/[^/]+\\/animation/i.test(u)) {\n"
-        "      sendResponse({ ok: true, status: 200 });\n"
-        "      return false;\n"
-        "    }\n"
-        "    const hit = _probeCache.get(u);\n"
-        "    if (hit && hit.exp > Date.now()) { sendResponse({ ok: hit.ok, status: hit.status }); return false; }\n"
-        "    (async () => {\n"
-        "      let res = null;\n"
-        "      try {\n"
-        "        res = await fetch(u, { method: 'HEAD', cache: 'no-store' });\n"
-        "        if (res && (res.status === 403 || res.status === 405)) res = await fetch(u, { method: 'GET' });\n"
-        "      } catch (e) {}\n"
-        "      const status = res ? res.status : 0;\n"
-        "      const ok = !!(res && res.ok);\n"
-        "      _probeCache.set(u, { ok, status, exp: Date.now() + (ok ? 86400000 : 604800000) });\n"
-        "      if (_probeCache.size > 1000) _probeCache.delete(_probeCache.keys().next().value);\n"
-        "      sendResponse({ ok, status });\n"
-        "    })();\n"
-        "    return true;\n"
-        "  }\n"
-        "  return false;\n"
-        "});\n"
-    )
-
-    inject_js = (
-        "try{if(document.documentElement)document.documentElement.dataset.xenoExtBridge='1';}catch(e){}\n"
-        "try{chrome.runtime.sendMessage({type:'xeno_warmup'},()=>{void chrome.runtime.lastError;});}catch(e){}\n"
-        "const _handledClientReqs=new Set();\n"
-        "window.addEventListener('message',(ev)=>{\n"
-        "if(ev.source!==window)return;\n"
-        "const d=ev.data;\n"
-        "if(!d||typeof d!=='object')return;\n"
-        "if(d.__xenoProbe==='req'&&d.id&&typeof d.url==='string'){\n"
-        "try{\n"
-        "chrome.runtime.sendMessage({type:'xeno_probe',url:d.url},(res)=>{\n"
-        "const err=chrome.runtime.lastError;\n"
-        "window.postMessage({__xenoProbe:'res',id:d.id,ok:err?true:!!(res&&res.ok),status:res?res.status:0},'*');\n"
-        "});\n"
-        "}catch(e){window.postMessage({__xenoProbe:'res',id:d.id,ok:true,status:0},'*');}\n"
-        "return;\n"
-        "}\n"
-        "if(d.__xenoClient==='req'&&d.id){\n"
-        "if(_handledClientReqs.has(d.id))return;\n"
-        "_handledClientReqs.add(d.id);\n"
-        "window.postMessage({__xenoClient:'ack',id:d.id},'*');\n"
-        "try{\n"
-        "chrome.runtime.sendMessage({type:'xeno_get_client'},(res)=>{\n"
-        "const err=chrome.runtime.lastError;\n"
-        "_handledClientReqs.delete(d.id);\n"
-        "if(err||!res){\n"
-        "window.postMessage({__xenoClient:'res',id:d.id,ok:false,error:(err&&err.message)||'Extension background unavailable'},'*');\n"
-        "return;\n"
-        "}\n"
-        "window.postMessage({__xenoClient:'res',id:d.id,ok:!!res.ok,code:res.code||'',version:res.version||'latest',source:res.source||'github',error:res.error||''},'*');\n"
-        "});\n"
-        "}catch(e){_handledClientReqs.delete(d.id);window.postMessage({__xenoClient:'res',id:d.id,ok:false,error:e&&e.message?e.message:String(e)},'*');}\n"
-        "}\n"
-        "});\n"
-    )
-
-    loader_js = (
-        "const requestClient=()=>new Promise((resolve,reject)=>{\n"
-        "const id='xc_'+Date.now()+'_'+Math.random().toString(36).slice(2,8);\n"
-        "let settled=false,acked=false,retryTimer=null;\n"
-        "const cleanup=()=>{clearTimeout(timeout);if(retryTimer){clearInterval(retryTimer);retryTimer=null;}window.removeEventListener('message',onMsg);};\n"
-        "const timeout=setTimeout(()=>{if(settled)return;settled=true;cleanup();reject(new Error('Timed out waiting for Xeno GitHub client'));},25000);\n"
-        "const onMsg=(ev)=>{\n"
-        "if(ev.source!==window)return;\n"
-        "const d=ev.data;if(!d||d.id!==id)return;\n"
-        "if(d.__xenoClient==='ack'){acked=true;if(retryTimer){clearInterval(retryTimer);retryTimer=null;}return;}\n"
-        "if(d.__xenoClient!=='res'||settled)return;\n"
-        "settled=true;cleanup();\n"
-        "if(d.ok&&typeof d.code==='string'&&d.code.length>0)resolve({code:d.code,version:d.version||'latest',source:d.source||'github'});\n"
-        "else reject(new Error(d.error||'Failed to fetch Xeno client from GitHub'));\n"
-        "};\n"
-        "window.addEventListener('message',onMsg);\n"
-        "const sendReq=()=>{if(!settled&&!acked)window.postMessage({__xenoClient:'req',id},'*');};\n"
-        "sendReq();retryTimer=setInterval(sendReq,60);\n"
-        "});\n"
-        "(async()=>{\n"
-        "try{\n"
-        "const{code,version,source}=await requestClient();\n"
-        "console.log(`Xeno Modpack ${version} loaded from GitHub (${source})!`);\n"
-        "const blob=new Blob([code],{type:'application/javascript'});\n"
-        "const blobUrl=URL.createObjectURL(blob);\n"
-        "try{await import(/* @vite-ignore */ blobUrl);}\n"
-        "catch(e){const s=document.createElement('script');s.type='module';s.textContent=code;(document.head||document.documentElement||document.body).appendChild(s);}\n"
-        "finally{setTimeout(()=>URL.revokeObjectURL(blobUrl),10000);}\n"
-        "}catch(err){console.error('[Xeno Modpack] Failed to load client from GitHub:',err);}\n"
-        "})();\n"
-    )
-
-    icon_bytes = _find_extension_icon_bytes(template_dir)
-
-    _write_json_atomic(ext_dir / "manifest.json", manifest)
-    _write_json_atomic(ext_dir / "rules.json", rules)
-    _write_text_atomic(ext_dir / "background.js", background_js)
-    _write_text_atomic(ext_dir / "inject.js", inject_js)
-    _write_text_atomic(ext_dir / "loader.js", loader_js)
-    _write_bytes_atomic(ext_dir / "icon.png", icon_bytes)
-
-    index_sha = sha256_file(patched_js)
-    resolved_fn = filename or (Path(urlparse(bundle_url).path).name if bundle_url else None)
-    _write_json_atomic(
-        VERSION_FILE,
-        {
-            "version": next_ver,
-            "previous_version": previous_version or prev_raw,
-            "bundle_filename": resolved_fn,
-            "bundle_url": bundle_url,
-            "url_filter": url_filter,
-            "sha256_original": orig_sha256,
-            "sha256_client": index_sha,
-            "engine_port_sha256": _engine_port_sha256(),
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        },
-    )
-    _write_json_atomic(
-        EXTENSION_STATE_FILE,
-        {
-            "last_version": next_ver,
-            "last_extension_dir": ext_dir.name,
-            "last_bundle_filename": resolved_fn,
-            "last_bundle_url": bundle_url,
-            "last_url_filter": url_filter,
-            "last_index_sha256": index_sha,
-            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        },
-    )
-    print(f"    Extension updated: {ext_dir} (version {next_ver}, filter {url_filter})")
-    return ext_dir
-
-def _ensure_extension_for_current(bundle_url: str | None, filename: str) -> Path | None:
-
-    if not FULL_JS.is_file() or FULL_JS.stat().st_size == 0:
-        return None
-    required_files = ("manifest.json", "rules.json", "background.js", "inject.js", "loader.js", "icon.png")
-    if EXTENSION_DIR.is_dir() and all((EXTENSION_DIR / f).is_file() for f in required_files) and VERSION_FILE.is_file():
-        ver_data = _load_json_safe(VERSION_FILE) or {}
-        if ver_data.get("sha256_client") == sha256_file(FULL_JS):
-            return None
-    ver_data = _load_json_safe(VERSION_FILE) or {}
-    return generate_extension_folder(
-        FULL_JS,
-        bundle_url=bundle_url,
-        filename=filename,
-        version=ver_data.get("version"),
-        orig_sha256=ver_data.get("sha256_original"),
-    )
-
-def _mark_patch_failed(
-    out_dir: Path,
-    filename: str,
-    bundle_url: str | None,
-    orig_bytes: bytes,
-    existing_meta: dict | None,
-    err: Exception,
-) -> None:
-
-    meta = dict(existing_meta or {})
-    meta.update({
-        "filename": filename,
-        "url": bundle_url or meta.get("url"),
-        "sha256_original": meta.get("sha256_original") or sha256_bytes(orig_bytes),
-        "size_original": meta.get("size_original") or len(orig_bytes),
-        "downloaded_at": meta.get("downloaded_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
-        "failed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "status": "patch_failed",
-        "error": str(err),
-        "engine_port_sha256": _engine_port_sha256(),
-    })
-    _write_json_atomic(out_dir / "_meta.json", meta)
-
-def process_script(
-    url: str,
-    html_chunks: list[str] | None = None,
-    target_version: str | None = None,
-    skip_runtime: bool = False,
-) -> str | None:
-    filename = Path(urlparse(url).path).name
-    if not filename.endswith(".js"):
-        return None
-
-    out_dir = script_out_dir(filename)
-
-    print(f"[+] Found updated script: {filename}")
-    print(f"    Downloading {url} ...")
-    resp = HTTP_SESSION.get(url, timeout=REQUEST_TIMEOUT)
-    resp.raise_for_status()
-    data = resp.content
-    digest = sha256_bytes(data)
-    print(f"    Received {len(data):,} bytes, sha256 {digest[:16]}...")
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="client_"))
-    tmp_file = tmp_dir / filename
-    orig_saved = False
-    try:
-        tmp_file.write_bytes(data)
-        started = time.time()
-
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        orig_js = out_dir / "original.js"
-        tmp_orig = out_dir / "original.js.tmp"
-        shutil.copyfile(tmp_file, tmp_orig)
-        os.replace(tmp_orig, orig_js)
-        orig_saved = True
-
-        entry_text = data.decode("utf-8", errors="ignore")
-        chunk_urls = list(html_chunks or []) + _discover_bundle_chunks(entry_text, url)
-        saved_chunks = _download_chunks(chunk_urls, out_dir, url)
-        if saved_chunks:
-            print(f"    Cached {len(saved_chunks)} auxiliary chunk(s) in {out_dir / 'chunks'}")
-
-        modded = run_auto_port(
-            out_dir,
-            bundle_url=url,
-            chunks_dir=out_dir / "chunks",
-            version=target_version,
-            skip_runtime=skip_runtime,
-        )
-        if not modded:
-            raise RuntimeError(f"auto-port did not produce mope_full.js for {filename}")
-
-        elapsed = time.time() - started
-        files = sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*.js"))
-        ep_sha = _engine_port_sha256()
-        _write_json_atomic(
-            out_dir / "_meta.json",
-            {
-                "filename": filename,
-                "url": url,
-                "sha256_original": digest,
-                "size_original": len(data),
-                "downloaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "elapsed_seconds": round(elapsed, 1),
-                "files": files,
-                "chunks": saved_chunks,
-                "modded_file": modded.name,
-                "status": "ok",
-                "engine_port_sha256": ep_sha,
-            },
-        )
-
-        print(f"    Done in {elapsed:.1f}s — {out_dir}")
-        return filename
-    except Exception as e:
-        print(f"[!] Processing failed for {filename}: {e}")
-        if orig_saved:
-            _mark_patch_failed(out_dir, filename, url, data, None, e)
-            print(f"    original.js preserved in {out_dir} (status=patch_failed).")
-        elif out_dir.exists():
-            shutil.rmtree(out_dir, ignore_errors=True)
-        return None
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-def repatch_script(
-    filename: str,
-    fallback_url: str | None = None,
-    html_chunks: list[str] | None = None,
-    target_version: str | None = None,
-    skip_runtime: bool = False,
-) -> str | None:
-
-    out_dir = script_out_dir(filename)
-    orig_js = out_dir / "original.js"
-    if not orig_js.exists() or orig_js.stat().st_size == 0:
-        return None
-
-    meta_file = out_dir / "_meta.json"
-    existing_meta = _load_json_safe(meta_file) or {}
-    bundle_url = existing_meta.get("url") or fallback_url
-    orig_bytes = orig_js.read_bytes()
-    started = time.time()
-    try:
-        if bundle_url:
-            entry_text = orig_bytes.decode("utf-8", errors="ignore")
-            chunk_urls = list(html_chunks or []) + _discover_bundle_chunks(entry_text, bundle_url)
-            saved_chunks = _download_chunks(chunk_urls, out_dir, bundle_url)
-        else:
-            chunks_dir = out_dir / "chunks"
-            saved_chunks = sorted(p.name for p in chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
-
-        modded = run_auto_port(
-            out_dir,
-            bundle_url=bundle_url,
-            chunks_dir=out_dir / "chunks",
-            version=target_version,
-            skip_runtime=skip_runtime,
-        )
-        if not modded:
-            raise RuntimeError(f"auto-port did not produce mope_full.js for {filename}")
-
-        elapsed = time.time() - started
-        files = sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*.js"))
-        meta_payload = {
-            "filename": filename,
-            "url": bundle_url,
-            "sha256_original": existing_meta.get("sha256_original") or sha256_bytes(orig_bytes),
-            "size_original": existing_meta.get("size_original") or len(orig_bytes),
-            "downloaded_at": existing_meta.get("downloaded_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
-            "repatched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "elapsed_seconds": round(elapsed, 1),
-            "files": files,
-            "chunks": saved_chunks,
-            "modded_file": modded.name,
-            "status": "ok",
-            "engine_port_sha256": _engine_port_sha256(),
-        }
-        _write_json_atomic(meta_file, meta_payload)
-        print(f"    Re-patched in {elapsed:.1f}s — {out_dir}")
-        return filename
-    except Exception as e:
-        print(f"[!] Re-patching failed for {filename} (original.js preserved): {e}")
-        _mark_patch_failed(out_dir, filename, bundle_url, orig_bytes, existing_meta, e)
-        return None
-
-def _load_detect_report(report_json_path: Path) -> dict:
-
-    return _load_json_safe(report_json_path) or {}
-
-def _flatten_symbols(syms: dict, prefix: str = "") -> dict[str, str]:
-    flat: dict[str, str] = {}
-    for k, v in (syms or {}).items():
-        path = f"{prefix}.{k}" if prefix else str(k)
-        if isinstance(v, dict):
-            flat.update(_flatten_symbols(v, path))
-        else:
-            flat[path] = json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) else str(v)
-    return flat
-
-def diff_reports(prev_report: dict | None, curr_report: dict, filename: str, orig_size: int) -> dict:
-
-    curr_syms = _flatten_symbols(curr_report.get("symbols") or {})
-    prev_syms = _flatten_symbols((prev_report or {}).get("symbols") or {}) if prev_report else {}
-
-    changed_symbols: list[dict] = []
-    if prev_report:
-        for key in sorted(set(curr_syms) | set(prev_syms)):
-            old_v = prev_syms.get(key)
-            new_v = curr_syms.get(key)
-            if old_v != new_v:
-                changed_symbols.append({"symbol": key, "old": old_v, "new": new_v})
-
-    prev_fb = set((prev_report or {}).get("fallbacks") or []) if prev_report else set()
-    curr_fb = set(curr_report.get("fallbacks") or [])
-    new_fallbacks = sorted(curr_fb - prev_fb)
-    resolved_fallbacks = sorted(prev_fb - curr_fb) if prev_report else []
-
-    prev_caps = (prev_report or {}).get("caps") or {}
-    curr_caps = curr_report.get("caps") or {}
-    newly_degraded_caps = sorted(
-        k for k, v in curr_caps.items() if not v and (prev_caps.get(k, True) if prev_report else True)
-    )
-
-    prev_size = (prev_report or {}).get("original_size") if prev_report else None
-    size_delta = (orig_size - prev_size) if isinstance(prev_size, int) and orig_size > 0 else None
-
-    curr_caps = curr_report.get("caps") or {}
-    caps_ok = sum(1 for v in curr_caps.values() if v)
-    caps_total = len(curr_caps)
-    diff = {
-        "bundle_filename": filename,
-        "prev_filename": (prev_report or {}).get("bundle_filename") if prev_report else None,
-        "original_size": orig_size,
-        "size_delta": size_delta,
-        "changed_symbols": changed_symbols,
-        "new_fallbacks": new_fallbacks,
-        "resolved_fallbacks": resolved_fallbacks,
-        "newly_degraded_caps": newly_degraded_caps,
-        "degraded_caps": curr_report.get("degraded_caps") or [k for k, v in curr_caps.items() if not v],
-        "caps_ok": caps_ok,
-        "caps_total": caps_total,
-        "detection_mode": curr_report.get("detection_mode"),
-        "syntax_ok": curr_report.get("syntax_ok"),
-        "runtime_ok": curr_report.get("runtime_ok"),
-        "has_changes": bool(
-            changed_symbols
-            or new_fallbacks
-            or resolved_fallbacks
-            or newly_degraded_caps
-            or (prev_report and prev_report.get("bundle_filename") != filename)
-        ),
-    }
-    return diff
-
-def _format_diff_summary(diff: dict, failed_error: str | None = None) -> str:
-    lines: list[str] = []
-    fn = diff.get("bundle_filename") or "?"
-    prev_fn = diff.get("prev_filename")
-    header = f"[Xeno Tracker] {fn}"
-    if prev_fn and prev_fn != fn:
-        header += f" (prev: {prev_fn})"
-    if failed_error:
-        header += " — FAILED"
-    lines.append(header)
-
-    sz = diff.get("original_size") or 0
-    delta = diff.get("size_delta")
-    delta_str = f" ({delta:+,} bytes)" if isinstance(delta, int) else ""
-    caps_total = diff.get("caps_total") or 0
-    caps_str = f" | caps: {diff.get('caps_ok', 0)}/{caps_total} OK" if caps_total else ""
-    lines.append(f"  size: {sz:,} bytes{delta_str} | mode: {diff.get('detection_mode') or '?'}{caps_str}")
-    lines.append(f"  syntax: {diff.get('syntax_ok')} | runtime: {diff.get('runtime_ok')}")
-
-    if failed_error:
-        lines.append(f"  error: {failed_error}")
-    if diff.get("changed_symbols"):
-        sample = ", ".join(f"{c['symbol']}:{c['old']}->{c['new']}" for c in diff["changed_symbols"][:8])
-        more = f" (+{len(diff['changed_symbols']) - 8} more)" if len(diff["changed_symbols"]) > 8 else ""
-        lines.append(f"  changed symbols ({len(diff['changed_symbols'])}): {sample}{more}")
-    if diff.get("new_fallbacks"):
-        lines.append(f"  NEW fallbacks: {', '.join(diff['new_fallbacks'])}")
-    if diff.get("resolved_fallbacks"):
-        lines.append(f"  resolved fallbacks: {', '.join(diff['resolved_fallbacks'])}")
-    if diff.get("newly_degraded_caps") or diff.get("degraded_caps"):
-        lines.append(f"  degraded caps: {', '.join(diff.get('degraded_caps') or diff.get('newly_degraded_caps') or [])}")
-    return "\n".join(lines)
-
-def send_deployed_webhook(new_version: str) -> bool:
-    message = f"Xeno updated to latest version and client: {new_version}"
-    sent = False
-
-    if DISCORD_WEBHOOK_URL:
-        try:
-            payload = (
-                {"content": message}
-                if "discord" in DISCORD_WEBHOOK_URL.lower()
-                else {"content": message, "text": message, "version": new_version}
-            )
-            resp = HTTP_SESSION.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
-            resp.raise_for_status()
-            print(f"    [+] Discord webhook notified: {message}")
-            sent = True
-        except Exception as exc:
-            print(f"    [!] Discord webhook alert failed: {exc}")
-
-    if XENO_TG_BOT_TOKEN and XENO_TG_CHAT_ID:
-        try:
-            tg_url = f"https://api.telegram.org/bot{XENO_TG_BOT_TOKEN}/sendMessage"
-            HTTP_SESSION.post(
-                tg_url,
-                json={"chat_id": XENO_TG_CHAT_ID, "text": message},
-                timeout=10,
-            )
-            sent = True
-        except Exception as exc:
-            print(f"    [!] Telegram alert failed: {exc}")
-
-    return sent
-
-def git_commit_and_push(new_version: str) -> bool:
-    if not (BASE_DIR / ".git").exists():
-        print("    [!] Skipping git push: no .git directory found")
-        return False
-    try:
-        subprocess.run(
-            ["git", "add", "mope_full.js", "version.json", "extension"],
-            cwd=str(BASE_DIR),
-            check=True,
-        )
-        diff_res = subprocess.run(
-            ["git", "diff", "--cached", "--quiet"],
-            cwd=str(BASE_DIR),
-        )
-        if diff_res.returncode == 0:
-            print("    Git working tree unchanged; nothing to push.")
-            return False
-        subprocess.run(
-            ["git", "commit", "-m", f"chore: deploy Xeno Modpack {new_version}"],
-            cwd=str(BASE_DIR),
-            check=True,
-        )
-        subprocess.run(["git", "push"], cwd=str(BASE_DIR), check=True)
-        print(f"    [+] Pushed Xeno Modpack {new_version} to GitHub.")
-        return True
-    except Exception as exc:
-        print(f"    [!] Git commit/push failed: {exc}")
-        return False
-
-def _record_and_alert_report(out_dir: Path, filename: str, orig_size: int, failed_error: str | None = None) -> None:
-    curr_report = _load_detect_report(out_dir / "_autoport_report.json")
-    curr_report["bundle_filename"] = filename
-    curr_report["original_size"] = orig_size
-    prev_report = _load_json_safe(LAST_REPORT_FILE)
-
-    diff = diff_reports(prev_report, curr_report, filename, orig_size)
-    summary = _format_diff_summary(diff, failed_error=failed_error)
-    print(summary)
-
-    if not failed_error:
-        _write_json_atomic(LAST_REPORT_FILE, curr_report)
-
-def _print_detect_summary(out_dir: Path, filename: str, size: int) -> None:
-
-    report = _load_detect_report(out_dir / "_autoport_report.json")
-    syms = report.get("symbols") or {}
-
-    g    = syms.get("game_obj") or "?"
-    ds   = syms.get("entity_map_cls") or "?"
-    cam  = syms.get("cam") or {}
-    gp   = syms.get("game") or {}
-    chat = syms.get("chat") or {}
-    ent  = syms.get("entity") or {}
-    skin = syms.get("skin") or {}
-    ml   = syms.get("movlock") or {}
-    mm   = syms.get("minimap") or {}
-    sp   = syms.get("spec") or {}
-    caps = report.get("caps") or {}
-    mode = report.get("detection_mode") or "?"
-    extra_chunks = report.get("extra_chunks_count", 0)
-    fallbacks = report.get("fallbacks") or []
-    ok = bool(report.get("ok"))
-
-    def _v(d: dict, key: str) -> str:
-        val = d.get(key)
-        return "?" if val is None else str(val)
-
-    print("=== AUTO-DETECT REPORT ===")
-    print(f"bundle: {filename}  ({size:,} bytes)  mode={mode}  extra_chunks={extra_chunks}")
-    if caps:
-        print("caps: " + "  ".join(f"{k}={'OK' if v else 'OFF'}" for k, v in caps.items()))
-    print(f"game obj: {g}  entity map: {ds}")
-    print(
-        f"cam: sizeVec={_v(cam, 'sizeVec')}  left={_v(cam, 'left')}  "
-        f"right={_v(cam, 'right')}  top={_v(cam, 'top')}  bottom={_v(cam, 'bottom')}"
-    )
-    print(
-        f"props: camera={g}.{_v(gp, 'camera')}  loop={g}.{_v(gp, 'loop')}  "
-        f"map={g}.{_v(gp, 'map')}  settings={g}.{_v(gp, 'settings')}  "
-        f"net={g}.{_v(gp, 'network')}  player={g}.{_v(gp, 'player')}  "
-        f"config={g}.{_v(gp, 'config')}  playerId={g}.{_v(gp, 'playerId')}  "
-        f"setPlayer={g}.{_v(gp, 'setPlayer')}  minimap={g}.{_v(gp, 'minimap')}"
-    )
-    print(f"chat: sendFn={g}.{_v(gp, 'network')}.{_v(chat, 'sendFn')}  pkt={_v(chat, 'pkt')}  key={_v(chat, 'key')}")
-    print(
-        f"entity: resDot={_v(ent, 'resDot')}  badge={_v(ent, 'badge')}  "
-        f"animUpdate={_v(ent, 'animUpdate')}  holeVis={_v(ent, 'holeVis')}  "
-        f"opacity={_v(ent, 'opacityGetter')}  diveAlpha={_v(ent, 'divingAlphaGetter')}  "
-        f"entTick={_v(ent, 'entTick')}  baseFields={_v(ent, 'baseFieldsCount')}"
-    )
-    print(
-        f"skin: wb={_v(skin, 'wbCls')}  skinPath={_v(skin, 'skinPath')}  "
-        f"species={_v(skin, 'speciesEnum')}  texLoad={_v(skin, 'texLoad')}  "
-        f"hud={_v(skin, 'hudState')}  fbPath={_v(skin, 'fbPathFn')}  "
-        f"unload={_v(skin, 'skinUnloadFn')}"
-    )
-    print(
-        f"movlock: input={g}.{_v(ml, 'input')}  movLock={g}.{_v(ml, 'movLock')}  "
-        f"sendPtr={_v(ml, 'sendPtr')}  rateFn={_v(ml, 'rateFn')}  "
-        f"ptrNextAt={_v(ml, 'ptrNextAt')}  ptrPos={_v(ml, 'ptrPos')}  "
-        f"screenToWorld={_v(ml, 'screenToWorld')}  "
-        f"ptrPrev=({_v(ml, 'ptrPrevX')},{_v(ml, 'ptrPrevY')})  "
-        f"lockPkt={_v(ml, 'lockPkt')}({_v(ml, 'lockKey')})  "
-        f"ptrPkt={_v(ml, 'ptrPkt')}({_v(ml, 'ptrXKey')},{_v(ml, 'ptrYKey')})"
-    )
-    print(
-        f"minimap: prop={g}.{_v(mm, 'prop')}  worldToMinimap={_v(mm, 'worldToMinimap')}  "
-        f"tex={_v(mm, 'tex')}"
-    )
-    print(
-        f"spec: reader={_v(sp, 'readerCls')}  batch={_v(sp, 'batchFn')}  "
-        f"uc={_v(sp, 'ucCls')}  bd={_v(sp, 'bdCls')}  jd={_v(sp, 'jdCls')}  net={_v(sp, 'netCls')}  "
-        f"sendStatic={_v(sp, 'sendStaticFn')}  "
-        f"rawWs={_v(sp, 'rawWs')}  subproto={_v(sp, 'subprotoFn')}  screen={_v(sp, 'screenState')}  "
-        f"pkts=(vp:{_v(sp, 'viewportPkt')},spec:{_v(sp, 'specPkt')},leaveSpec:{_v(sp, 'leaveSpecPkt')},"
-        f"lb:{_v(sp, 'lbPkt')},cam:{_v(sp, 'camPkt')},batch:{_v(sp, 'batchPkt')},"
-        f"c:{_v(sp, 'createPkt')},s:{_v(sp, 'syncPkt')},d:{_v(sp, 'destroyPkt')},"
-        f"pong:{_v(sp, 'pongPkt')},chal:{_v(sp, 'chalPkt')},chalAns:{_v(sp, 'chalAnsPkt')})"
-    )
-    print(
-        f"features: underwaterVis={'OK' if caps.get('showUnderwaterAnimals') else 'OFF'}  "
-        f"holeVis={'OK' if caps.get('showHoleAnimals') else 'OFF'}  "
-        f"top1Spec={'OK' if (caps.get('top1Dot') and caps.get('spectate')) else 'OFF'}  "
-        f"skinUnload={'OK' if skin.get('skinUnloadFn') else 'FALLBACK'}  "
-        f"arenaHudFlush={'OK' if caps.get('tps') else 'BASIC'}"
-    )
-    out_bytes = report.get("output_bytes")
-    out_bytes_str = f"{out_bytes:,}" if isinstance(out_bytes, int) else "?"
-    print(
-        f"verify: syntax={report.get('syntax_ok')}  runtime={report.get('runtime_ok')}  "
-        f"out_bytes={out_bytes_str}"
-    )
-    import_rewrites = report.get("import_rewrites")
-    if import_rewrites is not None:
-        if import_rewrites > 0:
-            print(f"imports: Patched {import_rewrites} paths → absolute mope.io URLs.")
-        else:
-            print("imports: None found — assuming already absolute.")
-    if report.get("idempotency_stripped"):
-        print(f"idempotency: removed prior mod payload at offset {report.get('idempotency_offset')}.")
-    if fallbacks:
-        print(f"MISSING ANCHORS: {', '.join(fallbacks)}")
-    elif ok:
-        print("OK all critical fields passed")
-    else:
-        print("WARNING: report missing or incomplete — check _autoport_report.json")
-    print("==========================")
-
-def _is_repo_up_to_date(filename: str) -> bool:
-    if not FULL_JS.is_file() or FULL_JS.stat().st_size == 0 or not VERSION_FILE.is_file():
-        return False
-    ver_data = _load_json_safe(VERSION_FILE)
-    if not ver_data:
-        return False
-    if ver_data.get("bundle_filename") != filename:
-        return False
-    current_ep_sha = _engine_port_sha256()
-    if current_ep_sha and ver_data.get("engine_port_sha256") != current_ep_sha:
-        return False
-    if ver_data.get("sha256_client") != sha256_file(FULL_JS):
-        return False
-    return True
-
-def check_once(
-    defer_notify: bool = False,
-    git_push: bool = False,
-    skip_runtime: bool = False,
-) -> dict:
-    html, not_modified = fetch_page_conditional(TARGET_URL)
-    if not_modified:
-        print("    Page HTML unchanged (304 Not Modified — using cached asset graph).")
-    main_url, html_chunks = extract_asset_graph(html, TARGET_URL)
-
-    processed: list[str] = []
-    skipped:   list[str] = []
-    generated_extensions: list[str] = []
-    deployed_version: str | None = None
-
-    if main_url:
-        filename = Path(urlparse(main_url).path).name
-        if _is_repo_up_to_date(filename):
-            skipped.append(filename)
-            print(f"    Already up to date (version.json + mope_full.js): {filename}")
-            ext_dir = _ensure_extension_for_current(main_url, filename)
-            if ext_dir:
-                generated_extensions.append(ext_dir.name)
-            return {
-                "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "found_urls": [main_url],
-                "processed": processed,
-                "skipped": skipped,
-                "extensions": generated_extensions,
-                "deployed_version": deployed_version,
-            }
-
-        cache_state = inspect_cached_bundle(filename)
-        if cache_state == "up_to_date":
-            skipped.append(filename)
-            print(f"    Already up to date: {filename}")
-            ext_dir = _ensure_extension_for_current(main_url, filename)
-            if ext_dir:
-                generated_extensions.append(ext_dir.name)
-        elif cache_state == "patch_failed":
-            skipped.append(filename)
-        elif cache_state == "repatch":
-            prev_ver, next_ver = _compute_next_version()
-            name = repatch_script(
-                filename,
-                fallback_url=main_url,
-                html_chunks=html_chunks,
-                target_version=next_ver,
-                skip_runtime=skip_runtime,
-            )
-            out_dir = script_out_dir(filename)
-            orig = out_dir / "original.js"
-            size = orig.stat().st_size if orig.exists() else 0
-            orig_sha = sha256_file(orig) if orig.is_file() else None
-            if name:
-                processed.append(name)
-                _print_detect_summary(out_dir, name, size)
-                _record_and_alert_report(out_dir, name, size)
-                patched = out_dir / "mope_full.js"
-                ext_dir = generate_extension_folder(
-                    patched if patched.is_file() else FULL_JS,
-                    bundle_url=main_url,
-                    filename=name,
-                    version=next_ver,
-                    previous_version=prev_ver,
-                    orig_sha256=orig_sha,
-                )
-                generated_extensions.append(ext_dir.name)
-                deployed_version = next_ver
-            else:
-                meta = _load_json_safe(out_dir / "_meta.json") or {}
-                _record_and_alert_report(out_dir, filename, size, failed_error=meta.get("error") or "repatch failed")
-        else:
-            prev_ver, next_ver = _compute_next_version()
-            name = process_script(
-                main_url,
-                html_chunks=html_chunks,
-                target_version=next_ver,
-                skip_runtime=skip_runtime,
-            )
-            out_dir = script_out_dir(filename)
-            orig = out_dir / "original.js"
-            size = orig.stat().st_size if orig.exists() else 0
-            orig_sha = sha256_file(orig) if orig.is_file() else None
-            if name:
-                processed.append(name)
-                _print_detect_summary(out_dir, name, size)
-                _record_and_alert_report(out_dir, name, size)
-                patched = out_dir / "mope_full.js"
-                ext_dir = generate_extension_folder(
-                    patched if patched.is_file() else FULL_JS,
-                    bundle_url=main_url,
-                    filename=name,
-                    version=next_ver,
-                    previous_version=prev_ver,
-                    orig_sha256=orig_sha,
-                )
-                generated_extensions.append(ext_dir.name)
-                deployed_version = next_ver
-            else:
-                meta = _load_json_safe(out_dir / "_meta.json") or {}
-                _record_and_alert_report(out_dir, filename, size, failed_error=meta.get("error") or "patch failed")
-
-    if deployed_version:
-        _write_json_atomic(
-            DEPLOY_STATE_FILE,
-            {
-                "deployed": True,
-                "version": deployed_version,
-                "bundle_url": main_url,
-                "notified": False,
-                "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            },
-        )
-        if git_push:
-            pushed = git_commit_and_push(deployed_version)
-            if not pushed and (BASE_DIR / ".git").exists():
-                print("    [!] Skipping Discord notification because git push did not succeed.")
-                return {
-                    "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "found_urls": [main_url] if main_url else [],
-                    "processed": processed,
-                    "skipped": skipped,
-                    "extensions": generated_extensions,
-                    "deployed_version": deployed_version,
-                }
-        if not defer_notify:
-            if send_deployed_webhook(deployed_version):
-                _write_json_atomic(
-                    DEPLOY_STATE_FILE,
-                    {
-                        "deployed": True,
-                        "version": deployed_version,
-                        "bundle_url": main_url,
-                        "notified": True,
-                        "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    },
-                )
-
-    return {
-        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "found_urls": [main_url] if main_url else [],
-        "processed": processed,
-        "skipped": skipped,
-        "extensions": generated_extensions,
-        "deployed_version": deployed_version,
-    }
-
-def _build_extension_from_latest_cache(skip_runtime: bool = False) -> Path:
-
-    ensure_storage()
-    latest_meta: dict = {}
-    latest_mtime = -1.0
-    for meta_p in STORAGE_DIR.glob("*/_meta.json"):
-        data = _load_json_safe(meta_p)
-        if data and data.get("filename"):
-            mt = meta_p.stat().st_mtime
-            if mt > latest_mtime:
-                latest_mtime = mt
-                latest_meta = data
-
-    prev_ver, next_ver = _compute_next_version()
-    current_ep_sha = _engine_port_sha256()
-    cached_fn = latest_meta.get("filename")
-    if cached_fn:
-        orig_js = script_out_dir(cached_fn) / "original.js"
-        needs_repatch = (
-            not FULL_JS.is_file()
-            or FULL_JS.stat().st_size == 0
-            or latest_meta.get("status") != "ok"
-            or (current_ep_sha and current_ep_sha != latest_meta.get("engine_port_sha256"))
-        )
-        if needs_repatch and orig_js.is_file() and orig_js.stat().st_size > 0:
-            print(f"    [!] Detected updated engine_port.py or stale cache — re-patching {cached_fn} before building extension...")
-            repatched = repatch_script(
-                cached_fn,
-                fallback_url=latest_meta.get("url"),
-                target_version=next_ver,
-                skip_runtime=skip_runtime,
-            )
-            if not repatched:
-                raise RuntimeError(f"Re-patch failed for {cached_fn}; extension not built")
-
-    if not FULL_JS.is_file() or FULL_JS.stat().st_size == 0:
-        raise FileNotFoundError(f"mope_full.js not found at {FULL_JS}")
-    return generate_extension_folder(
-        FULL_JS,
-        bundle_url=latest_meta.get("url"),
-        filename=latest_meta.get("filename"),
-        version=next_ver,
-        previous_version=prev_ver,
-        orig_sha256=latest_meta.get("sha256_original"),
-    )
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Mope.io Engine Tracker + Extension Builder")
-    parser.add_argument("--once", action="store_true", help="Run a single poll/patch cycle and exit")
-    parser.add_argument("--build-extension", action="store_true", help="Generate/update Xeno Modpack extension folder from current mope_full.js and exit")
-    parser.add_argument("--skip-runtime", action="store_true", help="Skip Playwright runtime check during engine_port.py")
-    parser.add_argument("--git-push", action="store_true", help="Commit and push deployed mope_full.js, version.json, and extension/ to GitHub before notifying")
-    parser.add_argument("--defer-notify", action="store_true", help="Record deployed version without sending Discord webhook immediately")
-    parser.add_argument("--notify-deployed", action="store_true", help="Send Discord webhook for the pending deployed version recorded by --defer-notify")
-    args = parser.parse_args()
-
-    ensure_storage()
-    if args.notify_deployed:
-        state = _load_json_safe(DEPLOY_STATE_FILE) or {}
-        ver = state.get("version") or ((_load_json_safe(VERSION_FILE) or {}).get("version"))
-        if state.get("deployed") and not state.get("notified") and ver:
-            if send_deployed_webhook(str(ver)):
-                state["notified"] = True
-                _write_json_atomic(DEPLOY_STATE_FILE, state)
-        else:
-            print("No unnotified deployment pending.")
-        return
-
-    if args.build_extension:
-        ext_dir = _build_extension_from_latest_cache(skip_runtime=args.skip_runtime)
-        print(f"Done: {ext_dir}")
-        return
-
-    auto_git_push = args.git_push or (os.environ.get("XENO_AUTO_GIT_PUSH", "").strip() in ("1", "true", "yes"))
-
-    print(f"Mope.io Engine Tracker started. Data: {STORAGE_DIR.resolve()}")
-    print("Polls mope.io, saves original.js + chunks + xeno-patched mope_full.js + GitHub extension folder.")
-    if not args.once:
-        print(f"Polling interval: {CHECK_INTERVAL_SECONDS // 60} min. Ctrl+C to exit.\n")
-
-    while True:
-        try:
-            result = check_once(
-                defer_notify=args.defer_notify,
-                git_push=auto_git_push,
-                skip_runtime=args.skip_runtime,
-            )
-            ts = result["checked_at"]
-            print(
-                f"[{ts}] found {len(result['found_urls'])} asset(s), "
-                f"patched {len(result['processed'])}, "
-                f"skipped {len(result['skipped'])}"
-            )
-            for name in result["processed"]:
-                print(f"    -> {name}")
-            for ext in result.get("extensions") or []:
-                print(f"    -> extension: {ext}")
-        except requests.exceptions.RequestException as e:
-            print(f"[!] Network error: {e}")
-        except Exception as e:
-            print(f"[!] Processing error: {e}")
-
-        if args.once:
-            break
-        print(f"--- Sleeping {CHECK_INTERVAL_SECONDS // 60} min ---\n")
-        time.sleep(CHECK_INTERVAL_SECONDS)
-
-if __name__ == "__main__":
-    main()
+    _0xdb13ae = _0xa9b693.b85decode("".join(_0xf4408e27))
+    _0x866a1c = bytearray(len(_0xdb13ae))
+    for _0xbc75e4, _0xd1ed9b in enumerate(_0xdb13ae):
+        _0x866a1c[_0xbc75e4] = _0xd1ed9b ^ _0x66c126ce[(_0xbc75e4 * 0x7 + _0xfdf2a0) % len(_0x66c126ce)] ^ ((_0xbc75e4 + _0x16b5ef) & 0xFF)
+    _0x25388d = _0x816989.decompress(bytes(_0x866a1c)).decode("utf-8")
+    exec(compile(_0x25388d, _0xfe2aac.get("__file__", "<xeno>"), "exec"), _0xfe2aac)
+_0x4b4c5d74(globals())
+del _0x4b4c5d74
