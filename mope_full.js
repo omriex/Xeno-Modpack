@@ -8518,130 +8518,13 @@ function xenoInitHudFeatures(){
 
 xenoInitMainMenu();
 if(document.readyState==='loading'){
-    document.addEventListener('DOMContentLoaded',()=>{buildGUI();applyXenoLang();xenoInitHudFeatures();xenoInitPlayerPresenceTracker();},{once:!0});
+    document.addEventListener('DOMContentLoaded',()=>{buildGUI();applyXenoLang();xenoInitHudFeatures();},{once:!0});
 }else{
     buildGUI();
     applyXenoLang();
     xenoInitHudFeatures();
-    xenoInitPlayerPresenceTracker();
 }
 setInterval(()=>{xenoSyncHudFeatures();xenoSyncMainMenu();},150);
-
-function xenoInitPlayerPresenceTracker(){
-    const TRACKER_HOST = (function(){
-        try {
-            if (window.XENO_TRACKER_URL) return window.XENO_TRACKER_URL.replace(/\/+$/, '');
-            const stored = localStorage.getItem('xeno_tracker_url');
-            if (stored) return stored.replace(/\/+$/, '');
-        } catch(e) {}
-        return 'https://ais-dev-ru2o7fhhem6762iknbhvgh-888350899564.europe-west2.run.app';
-    })();
-
-    let _clientId = null;
-    try {
-        _clientId = sessionStorage.getItem('xeno_client_telemetry_id');
-        if (!_clientId) {
-            _clientId = 'xc_' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
-            sessionStorage.setItem('xeno_client_telemetry_id', _clientId);
-        }
-    } catch(e) {
-        _clientId = 'xc_' + Math.random().toString(36).slice(2, 9);
-    }
-
-    let _isCurrentlyActive = false;
-
-    function reportPresence(isPlaying){
-        try {
-            const ctx = (typeof _xenoGetSpectateContext === 'function') ? _xenoGetSpectateContext() : null;
-            const g = ctx ? ctx.g : (typeof getGame === 'function' ? getGame() : null);
-            const srv = ctx ? ctx.srv : null;
-            const p = ctx ? ctx.p : (g && g.player);
-            
-            let pName = '';
-            if (p && p.name) {
-                pName = typeof p.name === 'string' ? p.name : (p.name.text || p.name.value || '');
-            }
-            if (!pName) {
-                try {
-                    const nickEl = document.getElementById('nickname') || document.querySelector('input#nickname');
-                    if (nickEl && nickEl.value) pName = nickEl.value;
-                    else pName = localStorage.getItem('nickname') || '';
-                } catch(e) {}
-            }
-            if (!pName) pName = 'Xeno Player';
-
-            let sName = '';
-            if (srv) {
-                sName = srv.name || srv.title || (srv.region ? srv.region + ' (' + srv.id + ')' : srv.id) || '';
-            }
-            if (!sName) {
-                try {
-                    const srvEl = document.querySelector('.server-selector') || document.querySelector('#server-select');
-                    if (srvEl && srvEl.textContent) sName = srvEl.textContent.trim();
-                } catch(e) {}
-            }
-            if (!sName) sName = 'Mope.io Server';
-
-            const serverId = (srv && srv.id) ? String(srv.id) : sName;
-            const spawned = ctx ? ctx.spawned : !!(p && p.spawned !== false && !p.destroyed);
-
-            if (isPlaying === false) {
-                if (_isCurrentlyActive) {
-                    _isCurrentlyActive = false;
-                    sendLeaveBeacon();
-                }
-                return;
-            }
-
-            if (!spawned && !_isCurrentlyActive) {
-                return;
-            }
-
-            _isCurrentlyActive = true;
-
-            const payload = JSON.stringify({
-                clientId: _clientId,
-                playerName: pName,
-                serverName: sName,
-                serverId: serverId,
-                animal: p ? p.species : undefined,
-                tier: p ? p.tier : undefined,
-                score: p ? p.xp : undefined,
-                version: (typeof XENO_VERSION !== 'undefined') ? XENO_VERSION : '8.8'
-            });
-
-            fetch(TRACKER_HOST + '/api/telemetry/heartbeat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                mode: 'cors',
-                body: payload
-            }).catch(function(){});
-        } catch(e) {}
-    }
-
-    function sendLeaveBeacon(){
-        try {
-            const url = TRACKER_HOST + '/api/telemetry/leave';
-            const payload = JSON.stringify({ clientId: _clientId });
-            if (navigator.sendBeacon) {
-                navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' }));
-            } else {
-                fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true, mode: 'cors' }).catch(function(){});
-            }
-        } catch(e) {}
-    }
-
-    window.addEventListener('beforeunload', sendLeaveBeacon);
-    window.addEventListener('unload', sendLeaveBeacon);
-
-    setInterval(function(){
-        reportPresence(true);
-    }, 10000);
-
-    setTimeout(function(){
-        reportPresence(true);
-    }, 2000);
-}
 
 })((typeof $!=='undefined'?$:null),(typeof As!=='undefined'?As:null),{"cam":{"sizeVec":"Vd","left":"oa","right":"Qc","top":"dj","bottom":"Dz"},"game":{"classes":"Bt","settings":"Wo","network":"Hf","loop":"Pq","camera":"Br","map":"gw","minimap":"minimap","player":"Ay","config":"Zw","playerId":"_r","setPlayer":"Tb","resProp":"Ac","loopRafCb":"Cw"},"chat":{"sendFn":"Ax","pkt":78,"key":"Zj"},"entity":{"resDot":"sq","badge":"Qv","animUpdate":"bu","holeVis":"Mz","opacityGetter":"Tt","divingAlphaGetter":"vv","entTick":"Oa","speedProp":"jt","boostingProp":"Sy","lowResProp":"Ew","hpHeightProp":"Iq","roundRectFn":"Au","p1BitesProp":"iA","p2BitesProp":"Fi","inViewFn":null,"hideBaseProp":"fly","fxVisFn":"vg","gfxArr":null,"setOwnerPosFn":"Pa","baseFields":["$m","$z","Bg","Ep","Et","Ew","HUD","Ha","Hu","Ji","Mz","Nm","Oa","Oo","Pc","Pm","Qh","Qv","RA","Rc","Rp","Ss","Sy","Tf","Vv","Wl","Yl","Ze","_q","aB","angle","animalConfig","arena","arenaWins","base","bf","biome","body","container","diving","dr","e","eaten","effects","flying","gr","health","hole","id","interpolation","isStatic","jc","jt","kq","ld","name","opacity","outline","ow","parked","position","previous","shivering","size","skin","skinAnimator","spawnImmunity","spawned","species","sq","status","storeKey","subspecies","tail","target","tier","tree","tumbling","type","underBush","usingAbility1","velocity","visible","wB","wy","yA","yh"]},"skin":{"skinPath":"Ag","fbPathFn":"_A","skinUnloadFn":"Kb"},"movlock":{"input":"Tw","movLock":"pB","sendPtr":"CB","rateFn":"vA","ptrNextAt":"Hc","ptrPos":"pointerPosition","screenToWorld":"Cx","ptrPrevX":"$q","ptrPrevY":"yv","lockPkt":230,"lockKey":"$b","ptrPkt":114,"ptrXKey":"Jb","ptrYKey":"zd"},"minimap":{"prop":"minimap","worldToMinimap":"Ed","tex":"ln"},"spec":{"sendStaticFn":"Qz","wqProp":"vk","camPkt":214,"camXKey":"bo","camYKey":"Jc","camZKey":"Ge","lbPkt":204,"createPkt":213,"syncPkt":25,"destroyPkt":94,"destroyIdKey":"Hx","batchPkt":63,"helloPkt":129,"pingPkt":96,"pongPkt":47,"chalPkt":184,"chalAnsPkt":148,"chalInKey":"jk","chalOutKey":"Oi","viewportPkt":116,"vpWKey":"xB","vpHKey":"Oj","specPkt":12,"leaveSpecPkt":153},"caps":{"zoom":true,"skin":true,"movlock":true,"chatTrans":true,"entityHooks":true,"hideWorld":true,"showHoleAnimals":true,"showUnderwaterAnimals":true,"top1Dot":true,"antiKick":true,"tps":true,"spectate":true}},{wb:typeof dx!=='undefined'?dx:null,species:typeof Y!=='undefined'?Y:null,texLoad:typeof Xu==='function'?Xu:null,hud:typeof xg!=='undefined'?xg:null,netCls:typeof Uc!=='undefined'?Uc:null},{Reader:typeof Pc!=='undefined'?Pc:null,Batch:typeof Ic!=='undefined'?Ic:null,Uc:typeof Uc!=='undefined'?Uc:null,Jd:typeof Kd!=='undefined'?Kd:null,Dec1:typeof le!=='undefined'?le:null,Dec2:typeof de!=='undefined'?de:null,Enc:typeof ue!=='undefined'?ue:null,NetCls:typeof hA!=='undefined'?hA:null,RawWS:typeof He!=='undefined'?He:null,subproto:typeof zO!=='undefined'?zO:null,appendTicket:typeof Rb!=='undefined'?Rb:null,fluxV4Url:typeof yb!=='undefined'?yb:null,fluxV4:typeof bb!=='undefined'?bb:null,clientVer:typeof Db!=='undefined'?Db:null,platform:typeof hu!=='undefined'?hu:null,vid:typeof Ll!=='undefined'?Ll:null,turnstile:typeof yO!=='undefined'?yO:null,entTypes:typeof Es!=='undefined'?Es:null,foodEnum:typeof tl!=='undefined'?tl:null,abilEnum:typeof Wc!=='undefined'?Wc:null,screenState:typeof Zm!=='undefined'?Zm:null,xpGainCls:typeof nv!=='undefined'?nv:null});
 /* __XENO_MOD_END__ */

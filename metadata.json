@@ -1,8 +1,0 @@
-{
-  "name": "Xeno Modpack",
-  "description": "Live active player tracking, server telemetry, and Discord webhook integration for Xeno Modpack on Mope.io.",
-  "permissions": [],
-  "capabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
