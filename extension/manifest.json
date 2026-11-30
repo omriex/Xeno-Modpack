@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Xeno Modpack",
-  "version": "8.3",
+  "version": "8.4",
   "description": "Xeno Modpack — Auto-updating Mope.io client fetched from GitHub",
   "icons": {
     "16": "icon.png",
@@ -10,7 +10,7 @@
     "128": "icon.png"
   },
   "action": {
-    "default_title": "Xeno Modpack 8.3",
+    "default_title": "Xeno Modpack 8.4",
     "default_icon": "icon.png"
   },
   "permissions": [
