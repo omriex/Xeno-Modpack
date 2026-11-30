@@ -22,7 +22,7 @@ const{code,version,source}=await requestClient();
 console.log(`Xeno Modpack ${version} loaded from GitHub (${source})!`);
 const blob=new Blob([code],{type:'application/javascript'});
 const blobUrl=URL.createObjectURL(blob);
-try{await import(/* @vite-ignore */ blobUrl);}
+try{await import(blobUrl);}
 catch(e){const s=document.createElement('script');s.type='module';s.textContent=code;(document.head||document.documentElement||document.body).appendChild(s);}
 finally{setTimeout(()=>URL.revokeObjectURL(blobUrl),10000);}
 }catch(err){console.error('[Xeno Modpack] Failed to load client from GitHub:',err);}
