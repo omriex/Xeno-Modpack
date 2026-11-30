@@ -7632,5 +7632,124 @@ if(document.readyState==='loading'){
     buildGUI();
     applyXenoLang();
     xenoInitHudFeatures();
+    xenoInitPlayerPresenceTracker();
 }
 setInterval(()=>{xenoSyncHudFeatures();xenoSyncMainMenu();},150);
+
+// --- Xeno Modpack Live Player & Server Telemetry Tracker ---
+function xenoInitPlayerPresenceTracker(){
+    const TRACKER_HOST = (function(){
+        try {
+            if (window.XENO_TRACKER_URL) return window.XENO_TRACKER_URL.replace(/\/+$/, '');
+            const stored = localStorage.getItem('xeno_tracker_url');
+            if (stored) return stored.replace(/\/+$/, '');
+        } catch(e) {}
+        return 'https://ais-dev-ru2o7fhhem6762iknbhvgh-888350899564.europe-west2.run.app';
+    })();
+
+    let _clientId = null;
+    try {
+        _clientId = sessionStorage.getItem('xeno_client_telemetry_id');
+        if (!_clientId) {
+            _clientId = 'xc_' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
+            sessionStorage.setItem('xeno_client_telemetry_id', _clientId);
+        }
+    } catch(e) {
+        _clientId = 'xc_' + Math.random().toString(36).slice(2, 9);
+    }
+
+    let _isCurrentlyActive = false;
+
+    function reportPresence(isPlaying){
+        try {
+            const ctx = (typeof _xenoGetSpectateContext === 'function') ? _xenoGetSpectateContext() : null;
+            const g = ctx ? ctx.g : (typeof getGame === 'function' ? getGame() : null);
+            const srv = ctx ? ctx.srv : null;
+            const p = ctx ? ctx.p : (g && g.player);
+            
+            let pName = '';
+            if (p && p.name) {
+                pName = typeof p.name === 'string' ? p.name : (p.name.text || p.name.value || '');
+            }
+            if (!pName) {
+                try {
+                    const nickEl = document.getElementById('nickname') || document.querySelector('input#nickname');
+                    if (nickEl && nickEl.value) pName = nickEl.value;
+                    else pName = localStorage.getItem('nickname') || '';
+                } catch(e) {}
+            }
+            if (!pName) pName = 'Xeno Player';
+
+            let sName = '';
+            if (srv) {
+                sName = srv.name || srv.title || (srv.region ? srv.region + ' (' + srv.id + ')' : srv.id) || '';
+            }
+            if (!sName) {
+                try {
+                    const srvEl = document.querySelector('.server-selector') || document.querySelector('#server-select');
+                    if (srvEl && srvEl.textContent) sName = srvEl.textContent.trim();
+                } catch(e) {}
+            }
+            if (!sName) sName = 'Mope.io Server';
+
+            const serverId = (srv && srv.id) ? String(srv.id) : sName;
+            const spawned = ctx ? ctx.spawned : !!(p && p.spawned !== false && !p.destroyed);
+
+            if (isPlaying === false) {
+                if (_isCurrentlyActive) {
+                    _isCurrentlyActive = false;
+                    sendLeaveBeacon();
+                }
+                return;
+            }
+
+            if (!spawned && !_isCurrentlyActive) {
+                return;
+            }
+
+            _isCurrentlyActive = true;
+
+            const payload = JSON.stringify({
+                clientId: _clientId,
+                playerName: pName,
+                serverName: sName,
+                serverId: serverId,
+                animal: p ? p.species : undefined,
+                tier: p ? p.tier : undefined,
+                score: p ? p.xp : undefined,
+                version: (typeof XENO_VERSION !== 'undefined') ? XENO_VERSION : '8.8'
+            });
+
+            fetch(TRACKER_HOST + '/api/telemetry/heartbeat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                mode: 'cors',
+                body: payload
+            }).catch(function(){});
+        } catch(e) {}
+    }
+
+    function sendLeaveBeacon(){
+        try {
+            const url = TRACKER_HOST + '/api/telemetry/leave';
+            const payload = JSON.stringify({ clientId: _clientId });
+            if (navigator.sendBeacon) {
+                navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' }));
+            } else {
+                fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true, mode: 'cors' }).catch(function(){});
+            }
+        } catch(e) {}
+    }
+
+    window.addEventListener('beforeunload', sendLeaveBeacon);
+    window.addEventListener('unload', sendLeaveBeacon);
+
+    setInterval(function(){
+        reportPresence(true);
+    }, 10000);
+
+    setTimeout(function(){
+        reportPresence(true);
+    }, 2000);
+}
+
