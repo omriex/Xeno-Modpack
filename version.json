@@ -1,11 +1,11 @@
 {
-  "version": "8.2",
-  "previous_version": "8.1",
-  "bundle_filename": null,
-  "bundle_url": null,
-  "url_filter": null,
-  "sha256_original": null,
-  "sha256_client": null,
-  "engine_port_sha256": null,
-  "updated_at": null
+  "version": "8.3",
+  "previous_version": "8.2",
+  "bundle_filename": "DVpe_pLQ.js",
+  "bundle_url": "https://mope.io/c/DVpe_pLQ.js",
+  "url_filter": "||mope.io/c/DVpe_pLQ.js",
+  "sha256_original": "8f242e1183dd7374beb2e56a789bdc58c804992f562c2920270bdcac3d143b5d",
+  "sha256_client": "1cebe8c2d920f45cab443446e8c66fe05f91dd6e2a591d7a8ed1984e2ff810d2",
+  "engine_port_sha256": "0b54664eb44e7f299e75f801fb3a18289947f58852905ce5d9e5d1655ded30b0",
+  "updated_at": "2026-11-30T15:14:27Z"
 }

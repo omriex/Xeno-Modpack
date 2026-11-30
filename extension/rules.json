@@ -14,5 +14,21 @@
         "script"
       ]
     }
+  },
+  {
+    "id": 2,
+    "priority": 2,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/loader.js"
+      }
+    },
+    "condition": {
+      "urlFilter": "||mope.io/c/DVpe_pLQ.js",
+      "resourceTypes": [
+        "script"
+      ]
+    }
   }
 ]
