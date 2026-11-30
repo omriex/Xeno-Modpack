@@ -1,2334 +1,468 @@
-#!/usr/bin/env python3
-import argparse
-import base64
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
-from collections import Counter
-from pathlib import Path
-from urllib.parse import urlparse
-
-BASE_DIR = Path(__file__).parent
-ASSETS_DIR = (BASE_DIR / "xeno_port") if (BASE_DIR / "xeno_port").is_dir() else BASE_DIR
-AST_DETECT_SCRIPT = ASSETS_DIR / "ast_detect.mjs"
-
-MOD_START_MARKER = "/* __XENO_MOD_START__ */"
-MOD_END_MARKER = "/* __XENO_MOD_END__ */"
-PRE_ADBLOCK_START_MARKER = "/* __XENO_PRE_ADBLOCK_START__ */"
-PRE_ADBLOCK_END_MARKER = "/* __XENO_PRE_ADBLOCK_END__ */"
-XENO_MOD_VERSION = os.environ.get("XENO_MOD_VERSION", "8.2").strip() or "8.2"
-XENO_BUILD_TAG = f"XENO_{XENO_MOD_VERSION.replace('.', '_')}_LATEST"
-
-XENO_MENU_LOGO_URI = "data:image/png;base64," + base64.b64encode(
-    (ASSETS_DIR / "menu_logo.png").read_bytes()
-).decode("ascii")
-_XENO_ADBLOCK_PREINIT_JS = (ASSETS_DIR / "pre_adblock.js").read_text(encoding="utf-8")
-_XENO_GUI_CSS = (ASSETS_DIR / "gui.css").read_text(encoding="utf-8")
-_XENO_GUI_HTML = (ASSETS_DIR / "gui.html").read_text(encoding="utf-8")
-XENO_MOD_BODY = (ASSETS_DIR / "mod_body.js").read_text(encoding="utf-8")
-
-_REGEX_PREFIX_WORDS = frozenset({
-    "return", "throw", "case", "delete", "void", "typeof", "instanceof",
-    "in", "of", "new", "await", "yield", "else", "do",
-})
-_REGEX_PREFIX_CHARS = frozenset("([{,;:=?!&|^~+-*/%<>")
-
-def _skip_js_regex(text: str, slash_idx: int, n: int) -> int:
-
-    j = slash_idx + 1
-    in_class = False
-    while j < n:
-        c = text[j]
-        if c == "\\":
-            j += 2
-            continue
-        if in_class:
-            if c == "]":
-                in_class = False
-            j += 1
-            continue
-        if c == "[":
-            in_class = True
-        elif c == "/":
-            j += 1
-            while j < n and text[j].isalpha():
-                j += 1
-            return j
-        elif c in ("\n", "\r"):
-            break
-        j += 1
-    return slash_idx + 1
-
-def _extract_braced_block(text: str, open_idx: int) -> str:
-
-    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
-        return ""
-    n = len(text)
-    depth = 0
-    template_expr_depths: list[int] = []
-    in_template = False
-    i = open_idx
-    prev_can_be_regex = True
-
-    while i < n:
-        ch = text[i]
-        if in_template:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == "`":
-                in_template = False
-                prev_can_be_regex = False
-                i += 1
-                continue
-            if ch == "$" and i + 1 < n and text[i + 1] == "{":
-                in_template = False
-                depth += 1
-                template_expr_depths.append(depth)
-                prev_can_be_regex = True
-                i += 2
-                continue
-            i += 1
-            continue
-        if ch.isspace():
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            q = ch
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
-                    i += 2
-                elif c == q:
-                    i += 1
-                    break
-                else:
-                    i += 1
-            prev_can_be_regex = False
-            continue
-        if ch == "`":
-            in_template = True
-            i += 1
-            continue
-        if ch == "/":
-            nxt = text[i + 1] if i + 1 < n else ""
-            if nxt == "/":
-                nl = text.find("\n", i + 2)
-                i = n if nl == -1 else nl + 1
-                continue
-            if nxt == "*":
-                end_c = text.find("*/", i + 2)
-                i = n if end_c == -1 else end_c + 2
-                continue
-            if prev_can_be_regex:
-                i = _skip_js_regex(text, i, n)
-                prev_can_be_regex = False
-                continue
-            prev_can_be_regex = True
-            i += 1
-            continue
-        if ch == "{":
-            depth += 1
-            prev_can_be_regex = True
-            i += 1
-            continue
-        if ch == "}":
-            if template_expr_depths and depth == template_expr_depths[-1]:
-                template_expr_depths.pop()
-                depth -= 1
-                in_template = True
-                i += 1
-                continue
-            depth -= 1
-            if depth == 0:
-                return text[open_idx : i + 1]
-            prev_can_be_regex = False
-            i += 1
-            continue
-        if ch.isalpha() or ch in ("_", "$"):
-            start = i
-            i += 1
-            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
-                i += 1
-            prev_can_be_regex = text[start:i] in _REGEX_PREFIX_WORDS
-            continue
-        if ch.isdigit():
-            i += 1
-            while i < n and (text[i].isalnum() or text[i] in (".", "_")):
-                i += 1
-            prev_can_be_regex = False
-            continue
-        if ch in (")", "]"):
-            prev_can_be_regex = False
-            i += 1
-            continue
-        if ch in ("+", "-") and i + 1 < n and text[i + 1] == ch:
-            prev_can_be_regex = False
-            i += 2
-            continue
-        prev_can_be_regex = ch in _REGEX_PREFIX_CHARS
-        i += 1
-    return ""
-
-def _detect_symbols_via_node_ast(src: str, extra_chunks: list[Path | str] | None = None) -> dict | None:
-    node = shutil.which("node")
-    if not node or not AST_DETECT_SCRIPT.is_file():
-        return None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="xeno_ast_"))
-    try:
-        entry_path = tmp_dir / "entry.js"
-        entry_path.write_text(src, encoding="utf-8")
-        args = [node, str(AST_DETECT_SCRIPT), str(entry_path)]
-        for idx, ch in enumerate(extra_chunks or []):
-            if isinstance(ch, Path):
-                if ch.exists() and ch.is_file():
-                    args.append(str(ch))
-            elif isinstance(ch, str):
-                if len(ch) < 4096 and "\n" not in ch and Path(ch).exists() and Path(ch).is_file():
-                    args.append(ch)
-                elif ch.strip():
-                    cp = tmp_dir / f"chunk_{idx}.js"
-                    cp.write_text(ch, encoding="utf-8")
-                    args.append(str(cp))
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        return json.loads(proc.stdout)
-    except Exception:
-        return None
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-def compute_capabilities(syms: dict) -> dict[str, bool]:
-
-    g = syms.get("game_obj")
-    ds = syms.get("entity_map_cls")
-    cam = syms.get("cam") or {}
-    gp = syms.get("game") or {}
-    chat = syms.get("chat") or {}
-    ent = syms.get("entity") or {}
-    skin = syms.get("skin") or {}
-    ml = syms.get("movlock") or {}
-    mm = syms.get("minimap") or {}
-    sp = syms.get("spec") or {}
-
-    return {
-        "zoom": bool(
-            g and gp.get("camera") and gp.get("settings") and gp.get("loop")
-            and cam.get("sizeVec") and cam.get("left") and cam.get("right")
-            and cam.get("top") and cam.get("bottom")
-        ),
-        "skin": bool(
-            g and gp.get("classes") and gp.get("config") and gp.get("player")
-            and gp.get("playerId") and gp.get("setPlayer")
-            and skin.get("wbCls") and skin.get("skinPath") and skin.get("speciesEnum")
-            and skin.get("texLoad") and skin.get("hudState") and skin.get("fbPathFn")
-        ),
-        "movlock": bool(
-            g and gp.get("network") and chat.get("sendFn")
-            and all(ml.get(k) is not None for k in (
-                "input", "movLock", "sendPtr", "rateFn", "ptrNextAt", "ptrPos",
-                "screenToWorld", "ptrPrevX", "ptrPrevY", "lockPkt", "lockKey",
-                "ptrPkt", "ptrXKey", "ptrYKey",
-            ))
-        ),
-        "chatTrans": bool(
-            g and ds and gp.get("network") and gp.get("player")
-            and chat.get("sendFn") and chat.get("pkt") is not None and chat.get("key")
-            and ent.get("holeVis")
-        ),
-        "entityHooks": bool(
-            g and ds and ent.get("resDot") and ent.get("badge") and ent.get("animUpdate")
-        ),
-        "hideWorld": bool(
-            g and ds and gp.get("map") and gp.get("loop")
-        ),
-        "showHoleAnimals": bool(
-            g and ds and (ent.get("holeVis") or ent.get("opacityGetter"))
-        ),
-        "showUnderwaterAnimals": bool(
-            g and ds and ent.get("divingAlphaGetter")
-        ),
-        "top1Dot": bool(
-            g and mm.get("prop") and mm.get("worldToMinimap") and mm.get("tex")
-        ),
-        "antiKick": bool(
-            g and gp.get("network") and chat.get("sendFn")
-            and ml.get("ptrPkt") is not None and ml.get("ptrXKey") and ml.get("ptrYKey")
-        ),
-        "tps": bool(sp.get("jdCls") or sp.get("ucCls")),
-        "spectate": bool(
-            g and gp.get("network") and gp.get("map") and gp.get("classes")
-            and all(sp.get(k) is not None for k in (
-                "readerCls", "batchFn", "ucCls", "dec1", "dec2", "netCls", "sendStaticFn",
-                "rawWs", "subprotoFn", "appendTicketFn", "fluxV4UrlFn", "fluxV4Fn",
-                "clientVerFn", "platformFn", "entityTypeEnum", "foodEnum", "abilEnum", "wqProp",
-                "camPkt", "camXKey", "camYKey", "camZKey", "lbPkt", "createPkt", "syncPkt",
-                "destroyPkt", "destroyIdKey", "batchPkt", "helloPkt", "pingPkt", "chalPkt", "chalAnsPkt",
-                "chalInKey", "chalOutKey", "viewportPkt", "vpWKey", "vpHKey", "specPkt",
-            ))
-        ),
-    }
-
-def detect_symbols(src: str, extra_chunks: list[Path | str] | None = None) -> dict:
-
-    ast_res = _detect_symbols_via_node_ast(src, extra_chunks=extra_chunks)
-    if ast_res is not None:
-        _ast_missing: list[str] = []
-        if not ast_res.get("game_obj"):
-            _ast_missing.append("game_obj")
-        if not ast_res.get("entity_map_cls"):
-            _ast_missing.append("entity_map_cls")
-        for _k in ("sizeVec", "left", "right", "top", "bottom"):
-            if not (ast_res.get("cam") or {}).get(_k):
-                _ast_missing.append(f"cam.{_k}")
-        for _k in ("classes", "settings", "network", "loop", "camera", "map", "player", "config", "playerId", "setPlayer", "minimap", "resProp"):
-            if not (ast_res.get("game") or {}).get(_k):
-                _ast_missing.append(f"game.{_k}")
-        _chat_d = ast_res.get("chat") or {}
-        if not (_chat_d.get("sendFn") and _chat_d.get("pkt") is not None and _chat_d.get("key")):
-            _ast_missing.append("chat")
-        _ent_d = ast_res.get("entity") or {}
-        for _k in ("resDot", "badge", "animUpdate", "holeVis", "speedProp", "boostingProp", "lowResProp", "hpHeightProp", "roundRectFn", "entTick", "p1BitesProp", "p2BitesProp"):
-            if not _ent_d.get(_k):
-                _ast_missing.append(f"entity.{_k}")
-        if not _ent_d.get("baseFields"):
-            _ast_missing.append("entity.baseFields")
-        _skin_d = ast_res.get("skin") or {}
-        for _k in ("wbCls", "skinPath", "speciesEnum", "texLoad", "hudState", "fbPathFn"):
-            if not _skin_d.get(_k):
-                _ast_missing.append(f"skin.{_k}")
-        _ml_d = ast_res.get("movlock") or {}
-        for _k in (
-            "input", "movLock", "sendPtr", "rateFn", "ptrNextAt", "ptrPos",
-            "screenToWorld", "ptrPrevX", "ptrPrevY", "lockPkt", "lockKey",
-            "ptrPkt", "ptrXKey", "ptrYKey",
-        ):
-            if _ml_d.get(_k) is None:
-                _ast_missing.append(f"movlock.{_k}")
-        _mm_d = ast_res.get("minimap") or {}
-        for _k in ("prop", "worldToMinimap", "tex"):
-            if not _mm_d.get(_k):
-                _ast_missing.append(f"minimap.{_k}")
-        _sp_d = ast_res.get("spec") or {}
-        for _k in (
-            "readerCls", "batchFn", "ucCls", "dec1", "dec2", "netCls", "sendStaticFn",
-            "rawWs", "subprotoFn", "appendTicketFn", "fluxV4UrlFn", "fluxV4Fn",
-            "clientVerFn", "platformFn", "entityTypeEnum", "foodEnum", "abilEnum", "wqProp",
-            "camPkt", "camXKey", "camYKey", "camZKey", "lbPkt", "createPkt", "syncPkt",
-            "destroyPkt", "destroyIdKey", "batchPkt", "helloPkt", "pingPkt", "chalPkt", "chalAnsPkt",
-            "chalInKey", "chalOutKey", "viewportPkt", "vpWKey", "vpHKey", "specPkt",
-        ):
-            if _sp_d.get(_k) is None:
-                _ast_missing.append(f"spec.{_k}")
-        if not _ast_missing:
-            ast_res["detection_mode"] = "ast"
-            ast_res["fallbacks"] = []
-            ast_res["caps"] = compute_capabilities(ast_res)
-            return ast_res
-
-    all_texts = [src]
-    for ch in (extra_chunks or []):
-        try:
-            if isinstance(ch, Path):
-                if ch.exists() and ch.is_file():
-                    all_texts.append(ch.read_text(encoding="utf-8", errors="ignore"))
-            elif isinstance(ch, str):
-                if len(ch) < 4096 and "\n" not in ch and Path(ch).exists() and Path(ch).is_file():
-                    all_texts.append(Path(ch).read_text(encoding="utf-8", errors="ignore"))
-                elif ch.strip():
-                    all_texts.append(ch)
-        except Exception:
-            pass
-    combined_src = "\n".join(all_texts) if len(all_texts) > 1 else src
-    INVALID = {"this", "window", "self", "globalThis", "document", "Math", "PIXI"}
-
-    dp_cls_anchor = re.search(
-        r'this\.[A-Za-z0-9_$]+=\{global:[A-Za-z0-9_$]+,animals:[A-Za-z0-9_$]+,foods:[A-Za-z0-9_$]+,abilities:[A-Za-z0-9_$]+\}',
-        combined_src,
+def _0x10c5168c(_0xa6d3e6):
+    _0x09c600 = __import__("base64")
+    _0x027b28 = __import__("zlib")
+    _0xb03208 = 0xf50164 ^ 0x5a5a5a
+    _0x5c0e06 = (0xbc37 ^ 0x3c3c) & 0xFF
+    _0x687dcabf = bytes([0x17, 0xa7, 0x56, 0xab, 0xad, 0x9, 0x68, 0x8f, 0xbc, 0xa9, 0x9a, 0xae, 0xc1, 0xc9, 0xb2, 0x1e, 0x6d, 0x3c, 0xda, 0x36, 0x6e, 0xf8, 0x83, 0x3b, 0x0, 0x20, 0x8, 0x71, 0x47, 0x50, 0xb3, 0xb3])[::-1]
+    _0xb2f83117 = (
+    'C@geIsqI{%(wYFd0<LjuZQsjooPY=?ncPcY6@Zd7B-31mW{`HY%zPo5taYb&_?>ad1+gvGBFCL12',
+    '7c)CievUlp_@n+M=FHT`TJdq87Hi8k;`UXD`9n7pSoHTC8%f1&g6E0MwE7NM3jB}zukjS59-OGCp',
+    '1$pDQ$OBE1OEK>_Oo+RE`zV2k13(QD3bDl`1|RXrPoBgJMRDa(NdR4_<E8UQkUEbmjNFX~5i-^Xq',
+    'c!=H50|*X{S4NmCsh{-AO0ssK@4Iu9vu4fkxj>Q^I9XXZ>?k1af%zpJz@jdVfhsGwvmk@ZV;asWx',
+    'tDa|hY_a1b1sC68%&kX|}-SHpM9zqo`!bHg(5c(J}E_S&bO_<ancMS6Y#+gzoEg%$88e!$7jhacw',
+    'J)jJdaeuVDN(Fb~p@_?;1xI(QdRV~GO^H~UYDockRnQpfo*@4mirx9tG!*%~F<l)fm)SSVdy3po{',
+    '0Zi0YPm%fx?y_48@i%c3a+?bh|L})4jdtnF2KApT4v-ByEkYuC70HGoeY-@Fl7RlBn^p68E~L)+b',
+    'f!oX%{_Mc=qh`$maqZv<1*H^{7%@4a9)lZ}QpcTr|ZVTu7%#FGB02p_WZ+gsQZr(<R|bS!>_nk&x',
+    '_<``AeA2LZC6n@IG`$^X~&v&y!P<QOtjj{nsxFz!UXD?yudyNz&<A10^elD_NCsr(LthgLivthQ4',
+    '-BuEQD`OeIN2tS~XXJM~Q&3+Z4{1`?wd3pJ!qB1~0j!g<*e}h|)2bamiSq<VLc?>P9R)pN-q<dO1',
+    'eLz0HP(Q=+nb^yJAnpR<380obQCMd+QQliMs};>%vwu>Fq>I7XS|D7~iE%!BA;IWleQO}9r$yXgi',
+    '_;TE9hfv*4QxMMo2M6BT9U$FZC{20hWpDgayuKKD@xBxu|qwA`${|welrAsO*P`o{1rx={>D%;sj',
+    'SHs;i(+6sJILuPPE`Bckql+?B6OoIXI2v+2-?kV6YM1c~`fZB^KFnZ&(c|9$D*Xi?<`3f%o1AaxM',
+    '>O6q362VR^;vq3HZ!c)e)>#5u6jYXuY9p8KhE8m7Ru+3pE>GU8?=-$i4EYvP2`u0f|1qKe6}I#b;',
+    '=sE9eNx>pa6xf1ov0NC&Zv|2tbt~sUT`;M95lLTHAbBM$tR`nn>jt-ZiQ;^;atir3ip4pBlP#Kp|',
+    'phZ+{l<s-VRpEU&lS(e(-Rn^!6t}sS48AT{rHmZtV^J-Qvi;om;WBlQP2y7^=jEzklUZ~~c3>sr)',
+    'jFgbm-0gPNGf*@7zcJQ&;vgZqB>z`IF6|-YK$)f6gWhQ+r~k8bm-sn_4>xVkFh!+jxM97KaikU)f',
+    'S{WcfSb5ncc($d#&w;3FRUPt~|cMHZ9(LLlG1^*|+)yb4ZpESpc12`@Sv4N6MX^A_APonk6;WCKl',
+    'Nd4HEj(L8zfoB??MFHQzD^K<ten4${0i23n5Tc4BlAuVt}E;K{mX_qF_9yiS)*r^%&c%}?gregwc',
+    '~U^=Z~a_{#2yaFX!;il}l5=Slees~_s0Qp{cF)m=g{IXnnX6Of%0eWeTA}M)=Re1=&7>0)C{p3S|',
+    '8!A;Ig(7{S@<LTC8zjhS^~${jOBiFE!$`c0uf^_CBFMuz6%_0FjNM$_>xI<s=Fs#}(RwK$-?1n{n',
+    'ZpCAV7rKR1fjvmP){Vs^*4VvAvq|FYQ5yNDh$Ww{weyZY>!s?^u#@eaAoqW)bd)G3Aw?hWA}BAv^',
+    '!2;*i*DcXJ$bAAs`XIQK*@Dx51`b=4&N%L^%6E7(4lXtb0>g+wT{lREOskTyxxv-dd%25HmNhssW',
+    'Fi_@_<1%e(|(D<0I+H{iI+Mpe+&Mmj*lyjV6rkLnK1deN(oRv`jlX4;Xqipw89-xXC6ei9s#rHdb',
+    '2#U^hq43Hg(8g<MVnXyv<eWwVVFOkd3{OgpNoFoL*juQ&QD<~wy%*AVdhJ#%6$x|{Jgk;?fCU;bd',
+    '-Y)L@&(ca=^wDpe2Uu6G9*5J3v;jvq3~eaKssi!T<3%ODz7|By8NSi>cxp*V5s^X~mqleby8D?N4',
+    'W~n*-=N*uN`*2-sKq(qe82a5#1<C<ML4Fz{wY7LL#_h5hMR$qoZ~fZg%RSxpo<)Q9)EcqM0@Vmby',
+    'eUHPL#j*?Jx<$A=mNXMj;F&xg*7gxms63DF{HA>65|;9rUhs@=4zygwWh+gC#kMW7vFO+5r{3q#1',
+    'tfKm9~e1<pX87nH6Mq)Ibf5rBm0PL#VTImDZLRWfkNAP$)ueT%@Lc4X^1eEb41C+dqPi9BD8DTE?',
+    '_H{s-4FoagozIs)p)?0(6BouoO3`pR}Xt)zC)Cx(UK@%(5`yZ?tYY`B8*XG^tia0*=qXZ9*vKg^*',
+    'Nc~Vhz!wrkEGw{6eT^zu#|le2p1}Ny_)CBl19MFA=((E|+tmWG%OcUs_ejuveX{<95uzw}1&ur{3',
+    'd~J~b6lJ~%Ulgr$u;7bhO})E?J1{K$a1WVjH8NL8mNS?Acb4eV<@;-yeW0Vv$sxo9z)8tt({1V8X',
+    'Z<+YT3NMUK(9VmGTB!G^ZaJPSz#bK2PX^DW`;H%@LEUvGfvm@z_r!l!;d>AWM$cj^}Z<w5zxSGh_',
+    'nu9k*#bA3S)`tT6N`lBWxP*}aIAGM=(uuA6R#Rjo#V9`jY4b7y7$2BagDO2Lu?_+K4kF`l|)!o@W',
+    '!@Vv^Bi+3m^)3sMm+rVPel@o*u*VCsqgSpfW2J!bQmaphF*s42&>J+21J!qHsBsLJ}GRNAcq?(|8',
+    'h_1&H0&^^XJ`5?!400(PzFc<I42i?=8;ja`mDkAbr;kcB&x$V;<RG7Psp(gvmSM&6BLYzKO(~(xI',
+    'HlLNS*K6Yld=+pTd~o9C!yTz-UH7IWMP~=?&Id*hvr6Q{8*MeC(de&N`n?VPPMS%yL!RJ_%nTYG4',
+    'EzDfMS}{Jorpr*lwixe+Hg`w;HOD&g#?!<(=T`rDA#~rWS~&4!z*agD2i#=SEY9C<>v2+?o*+Iaj',
+    'w$OAy@fvB|+6dCVE`+ebazcrUkyW=aF{H&Ywku+FD+n#Su}+%8m66*3B34lfL-hf)<isr+oN`r23',
+    'dx)T<WH;+by>L;N|O-T~AW#2P#1p%hK_8Fafjcjt8<@BWG7}vznI5x4S9Gs@J<k7K+3hGyV4nQ{K',
+    '<GMMVN5g;maH**eeZZyd_-iP#nt4Gg)BWn+I8XG~$FZuI$b-M0D&c((JlMyoew8^9a@N6S{{b@!D',
+    'Pzx9KUCl|!{;|JU&rpp^k{%AN!`H|vSEGViy~K!@7>A1jIOQ31usxNV~0UJ(`?n$h@ltf2XAI1V?',
+    'noDBKcGEoPS247pFbk07WOI#ui|9(kRpOsY3-xH;`H~<pa<OOMc7Fa1|$<z7qf;H-@AFGaa`}5bm',
+    ')vL%9l+Bipo3X5=v7|KktcX6x+yJJM^PorzJ27fZ2pa9~~EHjSH;sw*YC7&A1i40#ZJgXOnY=9?T',
+    'vj_O69q=84!YO`G|(}z@o-}rzGMqzyAqkO9;{atTFm>M{5^D~RmYW*q7pPwrc*XbqepDn{hfi^OI',
+    'iFuoC(+&u(YXPQV?#6b6)wp#_@B{fR6N-r{$j&TKi^rz+ohV)vZ7FoLT1W|4Uzw-8y&q1tzI-jZ%',
+    '(lBAg|eAcJ4#9vH-We2wuxLfdW&^AC3q$|>OYVTGZ8ze)m%I|28f+4BJ5tkl4m^frvjc1r?;HN(H',
+    'MOjT@?81-COV+ecN{Y#$3f(TwMcCXBhi*5^W}FRNe`ALz%HjE(`^%$WvG`yL0su3?8RUsr&SrTQP',
+    'jw0I9>D`b@o4T8eRw!quaEBkb!C7)A2D0N^(S{T6BY9={VC^_lNYnCc0&M^)+!0Tr+rZW7sY#nqi',
+    '=y}UN_ZUBPPrn}<)2!q{sc&a~F!cmgHJ1^qGYGI(v$<yztiMRvV=0k7DG;g12w_*KR1JhDE3TySh',
+    '?{K6hwR-u$h6J#Lb4+2b+dJ{ma}za@snjn?6*s=-vNUpmpOl3o@OPpk%6&F}R{di0;coxy5=FL*)',
+    '&6qXI=JT)=B+RT$q@=upA8c&O0#AWrNA;b-Ec<fii`!(M>fp+dpGc&YRLl<taLhC<0cEAfp5niFL',
+    '|W&D(0vuUy&sly0Dq`>exqYV=R8Hj0$*40mrW#!@=YB;sp2xi^G8@Y*UPK_i*8Z7*^qVBw+B;=hg',
+    '?)RM<+jxNSbw1lHWZlqlTu!Xd;cYYD22N!OGpTh~{xYGbA=K||d;m@@q5Mw-}748e~Fin@C2OCDO',
+    'iyr|mx-b}laLH_@6efyoUr3fhV7`H5ykUcLsf0$In-U_goA1+j^ocm>q_v_VKp1D`3iAr$o;Pr){',
+    'Ngvbtej^M3$uzd7y64@|lT9s1lyBkPt~_5dC&=KpIQo4^X%U$sY&;{s1*io!f6$vK&9ZbMTsU!dM',
+    ';hfvp)upJ1Xe`Hd^FB;xox7fOJa16*b)%!(9pV{tsJ&vS_1GZNjgYf9bVxv(5D+{B5v*OyT6q_^x',
+    'dQxyGy}WwO>_-f2H<gz|4g-^qV8zL%^@cbAR;dQsNeu&OA4Ulb}`ABpkpMN|50ZbU%!!LtV#NDpK',
+    'y{gzP~UtIK1M6X$6r=Z<xBWTGk-`mOkfe%_uO9r86l3laox=jXq5%wUFqmFFTYWpEXYXfY3V4n<_',
+    'onvD;NJ-C$}BNoc<cy|QKUqc5-N|Kq)*>3@)+ktWk5qcy;A|QT!B$rM189-~d&da)c4dU*AaP4vn',
+    'Svi}OLW89v7MP9+5q2+8^SylUEPxO5DN~k@bsZU6qpt+ZLz+DvZY)KE?@sw>JOK*F<4fj-b%9&0|',
+    'Nga&#hruIry%xBAd*gX*Yy}hXduKOg5ySNdrA_^Y&O^g%%=mLyU#T$PEAxmZoboWjTNmeY~7`_$8',
+    'WW+&;`@<dz>NBdn>?trA!A}_MnY}wFFl)db?-X+MA^mwtfc2Ux5cxZimAu==vU9lPV&drHmPo7iL',
+    '}3Uz~i$t}6CYetVG}(1vQoR#%;XuyS}2h16a<=f<kuY9vZqyu59*>#B)?)ZsKy6%9^r-Sg5t^Uxy',
+    'Kyb<<pSwIT3SD6q<P|_y>1{@!f_cxWH)Hp1h%*!`>h(s6M7&dRZH?%vlM|mJ0_6Z;yZTQTUf7E$=',
+    'o7l{n9xR!jZ$oVA<wt_IrXQe_O_cm=v^8aP!$b}TYCW_f+#zFq?53E%!n#AT*!q*F0d4+K;QB<ei',
+    'x1q?P&b9$WPP*}_h_6KvB-Qs?(Md$IEv3CPMW<P@V#%hQJ;Mc!T?Sk{1)_0uNRe}b=yoqqr(FNPg',
+    'JTi2wvs=`p;o6G~?TNrnRK`y{2L7j_5~ELkj8NVB4(ZVHMhbcSFvv%W*%WzSndTpdiZec09;Ms3b',
+    'sooy4|KDlSL#js9LdMz{ctI$Eam*@IQUxsgcY=)*ftv_sYJ3hhhBtY320wE-IXW-#GKb==<4c2J9',
+    'G1xHq{-|{8B^n39NTT0Cx!U!bT4JTOzkWN=l20VrjOGSL(VcZX0r0dvxlKiw+5SYc{!)uaX{)0g|',
+    'mjP9bir)tekF5W24M1_=O?3|kgeiU#(M`zu;P(0vwGzZVKy>g=;{O&(OXy3MrIhYs%+Jq133`>0d',
+    'E8q-GYu1Y&a>6K$RTi~f<9DC44&DY7g+U5!l#7bizrg3aT$eZpT2Eg(Qp7^o&9~150n=)^f2j;rm',
+    'gb~@8|+&Z-(-|%Ts_2(>DLnvDBCqIBM|MOs>a&DyvgU!8(jy;=cq>6hg;6Z$tk+*_NrZL&lzr#Ub',
+    'maSH-yj643xyGbj*2b*$vcPE2#uUcLDXw&-loy1Z3G6$KK}lCjm0{8{Hj#gJ{E6<58uD?kf0Ku+x',
+    '$x5c)+jb;Yk(-U2rSf<f13QLe^W<0IEx}4Bp!zkpkyeB=ZySZ*k&n5ID-3VM3hvML-2MO!in5%Yq',
+    'eJ8tjE$I=8B^wbR|7*W7C(-dMEpB%)(KK=CR=hwE8b2%X{>}eeF|ufOVoZ|kjKS;mr#ShM5Gd^fk',
+    'S@a%gvik1L6Z!wtoQ}d%*Uar5)!qmsWam{$6?iV`su|5jR_jNr*wezp^5DBzGwCj>N!inN3@gPUY',
+    'lwjKO$bdQH|@<X+YbE@OGg4ygyG-|LUt}3hZ?FDh8kSH?cA4c+_=T1V+|?q|)2@>x)z1O-}-5yd3',
+    ';$A<F1#fCaU>W+Xopg)Kt)&~18vkPKu#7gP^jV0sO*M2sVcA$0U59fV%mPoW!ue+y8Exh6R}W0xf',
+    'I{qPWMm~ZFee7++QM1?fK$?o=?{ZJc+iuo>K_3*k&hQX0Zv$-p6uZm?Qv1i!oAfm%hdD%f9OS#_5',
+    'eZiej9AK-Ium%>uk`Owf`lV`Au0r$cV4s~mS}PjWMwQ8t+z<sx2rVFw3#pIWW<DoUlkd?HWLoX35',
+    'w)&z70>m_-61>_naFehW)?*$pOFfl-F9|1d<}(9QXgQF9p@_F@L(~$ltO2l$@KLTlooXqTYW^Y<0',
+    '0<Eem97i9zs&MP-E*fvJ^a7d>ew45M({jf`G|fF(t(aezMuL{+@^_<pLp4O$NFmscKb*De1q0Cpg',
+    'VCVCCSP$+voXVx(1vEW#Mu%R>k^qujkmqWBL*kPo|JHnO#$*d3DyDZXeI+Ssd=<bVHU7WulcyTcZ',
+    'lN!zi8j-g#Rv~$$sg+&IeuDppj#ysAeQZp^M%w~MQ8qTz$`|26EcoN@K6^7g))gWd^n=#VK8gYPO',
+    'a(1vl31!;2+znBT^&3N(!F*MV+sHxaT%q!bG_B$%5;uh8A;x)9J9OOG++8L$G^2WbhTx`=5F*%As',
+    '~k|$;cDfunM%@+$IzhKuQ4|dapJ(N4n}gJS~vfdo88Z~heL8zIYoJI>rSFJ-UWW+I==mF4Db;xb@',
+    'l1hD$=_T<s>0_|4<BN^c)(E#h1HvsLV4eDFRAz1AYwbt3ZqugeB=_`R$m|m+@r8yJ%~rITyP&JrG',
+    'w$>4yHdiAEn}=K^ofe7^ebI<yp)!aUffAAFu5Plf6P%BXL$-+-6`-eH912k4>y0i|4qecz_O%%YU',
+    '-u3nGPqZ<1Ivg*LEc8p1+lYNGGF!fs}<8#pG3nvayHp`JndKHVD5-|%7;qVk$dsTVPaC5hLr;sNr',
+    'pREt|PdmDkaEJBkO)ZXZGa{vQ(U>f<!ky4im)bvQf<_=Ne6%sz%F|Qj8)&E<1yG5H(0(wr%g-Xks',
+    'ZY%zU71r35QLbMRxm=>%bW>4Pf(c+Z<w)#N;ND#f-CW70bnO-uF6VC6H-^Iv`1`jIqGQJhhoqq7Z',
+    'XG<g&g=^j2%r!MD$SNINy~k_M&EhtC+oqGQx_8bE0ZxbyF)P0~edApFYWc_2<c!^qx+yZ(QuL1SI',
+    'XF<?%J%t*Tfv&T|Y@2n|}xV@mMVmt)4rEF_BlqpVjPJS4-LmWX?!+psJ+=pRYg7e$^_#6;<}M_vt',
+    '9Pp0!c+$$7&_52<54rX(eg~L*k&-Tdp)$gY}AScMH<4y98$lP<j#K9vW&^e!p!Av?}z+7LF=<_OU',
+    'MXDwbapVr>+A!igssUwjL>c=-$nHwJAhFv)?~bsRWWr>0YU!5urEt^cTkvxNY}}ohZLk~GJO)<u5',
+    'Hd2`6lhfX>x%)OrGOJr@NC+Zy>UKDK8ksw#c*ymvED1Dm(euZymlJdk1|<fjG81qsYV|?YkOd@wd',
+    'pN0HpatsJ#l>dfW{^5+;htPJzeypx2lgJ>Ct`t0;?PXb)OU{T83W@1U!Dh=yuVC$$$E?9uy^&K9!',
+    'V}>zh2kE;6_i*si&Oc9)0}fDHAxVwfBp{{_my5#An+Y%GNza<w5WCk&{b^R9G&4s83uu%o|1osq2',
+    'n)daF8fnmdGt}yYbSW6WQmMZFm*oe?htwIDm&yLE<uaK7M(TcINBf~AjnHd?Y1SZz30R~krKf7ts',
+    '_}jJqu(?k-5?|gCh#V@4e1Vj2zr<%SXC#rWKL|dSnb_${<kf3QZ?UBjdlZ_L#HBA`A-`xFg7I&_D',
+    '3On%h#i7{vq23e>r5UWXlaXG5hMi}SE?L+?hLczC{RSx((rWvk_9<L_IzkC$c^a$<((@E34n@B{Z',
+    'tXR^6<h=V$fkJ#?b2|*iNMzDv1T&=@#j!3<x7{09LBf3^*Y(j>!}#O#bdAIK*J@iW{%hy%)mq$d`',
+    'qYq&o@um*dw!M@_Z@gUt)o&Gdo}hWKTKeWNF4KDCTkHI=`U;d}HJXtw_8loq_mag0XEIWlZw3_XT',
+    'EMW8xe--5wL-{Wexd%Kph`UV--sEX)1-p?df$qjeSFWEoE&{P&5=gcsFc(kT8g}mpCwYgevr#%m|',
+    'TQaSvg&)~*M=HY8JatL6l+oXXL3-69@7?r$=porij3?12i+ztX1H77nMon;Vi1BphIX}vu5%E`&9',
+    'egU33Ml^%gaQnR<=@IcyD351X?pwUzM{~fvOO!>rr5h>6m(xWm9eukGU2(x$ZbtTGOQ^6*tWWR5t',
+    '6p~P}z;n@>G!2IJT^F)+u)s;nY}{kC9)UzKsS^vRjha`>1Vr;K+m_(r~=;RI8R%S-$)$2*Au+Q2t',
+    'zTp}XL$X$@aSQ1viO&`NE}_ZwS(6*KtyuC0b%%Jis}E13~k^c%j<-<s^276n3fKJ`*9#2TM&vJqM',
+    'Wb41QFeX8A4YVyb!-s|*~F$hamv!$C@{vJKz-CcR}lSptu_}*Q@7fxkL*y6=&1*Tl7bG>}U3N^ft',
+    'Ph8K?Yx?)PC3csSSM?JCAnR|u_Mv1s>-%+eJLWHaiZS#yt8<}RBPY<DD46JVhF(?Op;@J|j={&W<',
+    '(-nEIy-ktUs2htvah>HbtLOkk@H(ytask3rOkQOz1&UsA1X(D!FPjz6%RQYi8?b>t=t3StYSDEWu',
+    'Ivlt8`;og_&;G#qz^xYEpk16XM0`)NHf@iuQ|rjP?v=lp9BGTZUXvS@16Q2-R_J=@Po~BAikLM!e',
+    'B9Ce<1S)Z~!mM{~=1?B6|>11vxcS~RS4X*LwtE=n%eP=d}mm~5ce(IQp=06T2Gea{`Tz5W2NK*QK',
+    'ONvL+iC<J8P_D+2JJkl)`z|sIBFBlIP5X5&U5Z3BIqles*+s#T`gw)J8!~O#rzR;)gEhV`Xn-j<E',
+    'x^H|{3`0O)tIRO_#?JuOIw7wej<P-5MbRCA4F1-|>VD~L2)rpuoI-j2s+;f)rFzcgi{{9LlND?AA',
+    'mf%zdMdnEXMviW%?>~{ednE{Bb#-po1p5t%5fJu`=Jzv@_`+~1v+jG+NY!WQFK1HbH^NQ7zRE3pR',
+    '!-AAu~U8G5TB5*1S^P>N%@Bk-&EPJBmr&fNg)H;=a(&+g#$6xn>-rD;c6x#8NR`h9R^5R}3BFJh2',
+    '(7RMg~b?_aiG>)~(54+eu-`zq+`Haxv<6aw_5e(ao)4Gk+++>C1q;5Luv;bI8C7GABXqH0UT6tq5',
+    'RsN%TTNAPi5{5EC((u<0-Q2PR@t(dX-VC!Z9xNL6GdwIq}hcWFoD+H>$laKtifvwC&dN3|EbUx*0',
+    'fV8&lu~cjj?bm(T(=EEQiX(9&+52n&WMuC*vrEmk#Q+Ww^Q>vfEFQ(|2lwqo#42+)du*m2&|xltK',
+    'Odb$B^WwxtoKk%{5#npi=++3J`t<;X`v(V>QsZ(sn~lWD6^&<Y-j~T!TKpA6Q%Z&D<u9^HeFV^AO',
+    'xRLY^~j9BWuT{i_9)}_ecqN_*)9oHxD|<_iDDOFr%7{#c~pbVe61Hp0uyY)n#kZQRrJpz~P=}ZL_',
+    ';o>vX7$a_+6Sl{Ixh@Pxp|_+)x(i#MH=5-PYZqMkpW*Y*=jjU|UNr%5Po1X3*5gXEX{<^IJFD!Ja',
+    'xAvx|inN6LWlTW<#0P?bd3@lD{+04+$svh43?qfeD&FYE%jFEt+SBhFEo{9XBWUPUDKcgaA9%Z|>',
+    '!`H(n2NO&dF2EZMybSkFY+_aRz+B=RxIzFzso)owTObQE`vf5%w6s{3EMN?bk<B`GbY{gyD)k?2d',
+    'pK>}yUdCF*#A7ec*~Nw@kN0OR~B*AJI3nLCTlm_-{`awNb2Whe3!T6MWi3AbZjA|b?RSLAE%O})A',
+    'K3*6U*uZ6!Q*4(d*xy%<sN`T8}0}zgRUKUm0lED|=;6BGR~Q+!^FgYl6)t>`|Ovg^R>jBOCuSc%o',
+    'F<lOlHF@X>M!<w{a|faqDnD8r&al~2Mlw%~W3(5pq`yCmyf+=Dz99d!LggK16)&&og}6o>5><1A-',
+    'SAsub`Ec}je@Q}9o)02Nw6FQk}BbV?C%UShJ2><~q9A`YVr~QE5(t#!%lJOd1MHX6p6-CcX;3Sr<',
+    'mZXe)l@ZJ$G_aWDy86zjoG^r(p(Dt|p{orQ7i85y@U1;u;yj{MdTnS>42Vfy>VTbDhrXAR?9O~(A',
+    '@qGbLWDr1icP7QO)YiEX)lNN$(U5UpaKVtMS{K^1H9J!k%VtYiv$hzCizpC<5%SY!xq}*;tMbrjK',
+    'n$|NbHO#niU|4_=xld94CdVURI;{6CAh~qPK@{(p}#=L9OrM&RhP47hy-i7U+h;BOPt;RL&}>tjR',
+    '*T{pwJ-Sh?o1#t>EKM&YFdi6H^?85Pzm3RUro44452ul#0l4c~izyi|kn`>9*@2m3GC<JdQ*B$Qi',
+    'wbt_cAQ(2KbxDi;r_FZ#d@7!Az=owYDMfhr3VM3})+Td?qOv`gV_-i_o1{ur%iz{~hvj*?Dq|S3a',
+    'k4T-YEnbEanoyrcdLBA+16Q<pDReQTp9HDwLe3OU@q*oj)E7%{(cC;;NDrX&&39Ict~GkA6HLI7`',
+    'm3Y)^A}`T1mcYORA9}Z-2diBBjp8dVB_zeejc%+#uxz9Yw)R9pPLOHOVM#p*|j91;v`<R851Day2',
+    'jqRT2hTua3>q^*8SaJ4VUqkLS&Qs4yTTq^e`k4PHtzxfXa|81XaoIy3W$xYhFUvXZrAXH8bu0Tws',
+    '*&(G%r3bDZ@E?}v_9NC;raGJ4YDU?pAFs5?prxlCdErpP2S(N&r^*!Wmv|8ruVgzH2aeoHOm2dQb',
+    '^e?mAOghd9bV{rOZCQNIgBYAov3Iz0nzlyhBvv$HqRlrwC%*P_y+uvEv6r>y6E-WcNTRM+DfyQyP',
+    '_GMh$-UCtd+(w1``#Qpc)UFS1oj=TsdX$jNW}Q=LLWjVi_dtoGRi{pD8s{?`YTf_diTE<TKyo&!i',
+    '{L`J{j<~#L5=6Fhsb5Q5s?w{(G7VA+(E5Phihj(-%8y^<Z7uCHyM)@v?6x1$DU|awS`357$HJiqu',
+    'Oxm!Q2ImVz&~3TcV)$y;N7|Uk<L9f4RpsBNlH+0JRNaX<UZ%gPQkOC``D=@@matIMJQ^Yfc&R#21',
+    'm1$qN3}7bOri?quW$z~P<-{TRVq*4<!}bFn}{_v69yXKlvm`LgQu!njob<Pm7$r|5WgRS7Or$z@<',
+    '0#>AWD-~h%0tL6qa@Oqk@xs8lbIs(4X`PxFPkrvoQIb!ZApBj>V&GjwNE>{hQuBx<6?bY~|jj;{i',
+    '?c;tQ-I@dCvk=2?Z(C8!(gC_<pf{nrd8O=RtQ>9^bpg~QG9QExr-l@8WJ9L=;_;4tR(r=MLiB$bo',
+    'Rmkce@$>Qqu5da@lGP?`vYrHVUDvR8;@jNh&hJi*qLO*9vzf*;2Ut{$9A0N!2I0u``rR#(O7^=cG',
+    '_#26G+%<bdl6|U0#)P9ZA56u#r=(Qx|M_jEf*?_|g1?X)7m~l88M3=tXjUIxtohGjjHq3IoSvKCa',
+    'g{_dit2))S=pi);#8R6wNu>o`B+6cY!b=bVj#^Csic6WNlUa`iBnEr%ynLF8J0cro(#?GyQP?t8c',
+    'gWJJh^4UFK*(}eJV)sCFK=FxM*wNXdt8ieF>rz=rMdc|RtU6s#;uYD%24Z}{_`LxYY+c48}0kmlZ',
+    '*9!7hahB~A&W!D8HFv#dkRJge<T{t!!;{$|NBc^<cWc4mC#a#2{!xK>{4t7V!tM<YzSI7*iWu)lN',
+    '`DsrgP)O2+G5Nxa35*-YMv-~C&Sre9y56Fco+3<2uOGWj(tp-#DJ>lOWl7^irBG449EuOPHb;ev4',
+    'iYFM*}5##L7G&`~{c1oSj<E=qoyI0;r2m6jP$RhWqik%05bn;Br(JJ!h{g?y&CV${w0A1+0SrH`r',
+    'hW3uXU{x-iziFifA-3}_!GNR>LD23M1E*|Gb`=^(>l_lr1~$_jJAzK!FC3D9Fv?A|*2%Yz7vTKS7',
+    'j{%Ld4vKs=pi)GB<i7LtC60svJFkIvpSyRLE-?K*&ifWqV*sP7{6cHt8x5y()HTn0xT;M`7Mm8gE',
+    ')*7*L^UO3A^H(2%Ss3lLl7<x@bX?S34p(+2@kdo&;o_kcnn^G~W~GnS{@?j>VTay1#p8emlR6`wJ',
+    '4cfX>>Ir}Y#F84&#ooMCWJJ5=P<cBKV-=pc$5Dd$+&zIc!*u7vZm3WB!~J%L03q4tF;%v5>0De7>',
+    'VFX%>vH>_qvJRmQh2EEeBU%gu!y)W4}ZqBx#ZoT)n%H0MQg?TPzM&HqD_!ECY%O8{5Uf|Hb!zN72',
+    'z2=>0Iov0?oOXLy2Bk$8TYaHfwT;+&v=H9#E=&w{_dUei+;7~Y;9Z;dtGeY?}XxTO%Lw}<I#Z2di',
+    'O=ZqZSsOn14D~zQALH-U>n9Z<cP$x}{@i;W_;Y0Ze`Pjc?;YVDjO}zhd(3((<@`ERl*{Y&-Fh4}4',
+    '&)Bvht~z_DEYzobs|7evf@@C%Ob;pLi%yK2>#c<9oIx$QuInw!fgx>o`}Xv?^S_^M^Lf}rs&JM4@',
+    'fbz)*NGjs-DNOjhfY$2iN!&$bTp`YH@g)E1lNU7BAc#R3J0aUadOJ_03MBjnSKnKFT_Pm2DoExzH',
+    'QH;*f*f_&7mX)?9Ej+BjMA<2_g0b9PlQzmF{EBwm~(IaurTq4iJ}7y$bmEO{5&V6%)Wi?rNW5^el',
+    'TCu3elZ-t$(sH@w~~f^lB$@v(84rE&V1e)`_7LeOjAR;3vJtA*Esi`9gAe0m7vdxn9|-K14kfu9&',
+    '@)IG?SD`|>*&eVhZ-*$aKTLdi4$hj3LtrOzC?Td6wkknT64>#^*-x(5_J{o)bGhi9CR_B)iu_D1%',
+    'j7SgG1vQ~t9j5Tgb!e6LfgIFSv$^u@k4qziElpf)rV>|4zHr48I2H9&-@ITj{Vml*GO&d|{87hbW',
+    'tYG-z&DwJ3T4as5>m=ERn1VNMwpF64;v?&H+zP9ZbUqO?!m5!D7jSub!|cLl9_t-61_{eTZ^?jpZ',
+    'CppAg?tx1$7%gq&GZu2Dd|W5U*tO+RfQ$Zs>IOjsJGSH=nRdL4V@e)QBW~&VB`}-sNkf{ZVg8;W+',
+    'JOfa9;%BcW&3+^XaTgVGS)mGzSMBkYaei7M0}L?e9;cf})s_0_+zpOr@$$LaUhKHCWS_o^I%<rDF',
+    '^H2(S|6278GAkxpaZD`*I!olNVD^Dy`Y3x(7^eWAQ9m&x9_SnDVD?Lp3YQ~7eEku1t*ed2!fRXkI',
+    '7p<8hVYGSrm{432qm_J*UeLRkPy=dyppE{00%I>d`Ck347&C_EoO>74Nf)P9o04Dc)<~9!VjdW)2',
+    'L)4G2`vXkZ5^F63D-H3o)Y1*(f|L3lRQBhb!|64<;O5$?k|-B)l_RMc+3X|_-dlNVnM$}Y%QUvqQ',
+    '^7{Tz*mC_lvZfKjPM_rN>f)3BN_-d?$XoM=r9Ifm~ewU<IUr-X+;D@b9L&8}?1Sm>ev_bi%k{eFA',
+    '!SwSoN*q8qE)gl=r?EnAz!hMcCrHDuis8t%1vu8CsGI-{gr0y{}vD_O`6-;)xvR!5{>^V|!8IRls',
+    'hHK;Q|KT@)(g2_HMRzGS7vZX6_lf7<mc<I+FU0w<s)w0X>NkMv<w{Fg6V*}|HGyKrFI_iX^GzXqe',
+    'FU!={#5x>9Wsi{Q(2uNx#7HX$^Up5r7AJ8t1;*l^=u4_Y*W=bNP{GEsYhY8d?o2*%akzD%LQCO&q',
+    '2Vnrzw-ou#1H!$9-p+etkIuIxh<Va?`Ugj;?(hpR3V@rHRswVkeNsBRLKBEkV~qd<k^zifjuXWbJ',
+    'D$4lUJ&7l^Tg9X{CFR?Y-RbI079>eDWK}L^3py_Y`qJKy0i((&4nRGCF-^O(_t+4SZ4R$tA2_*(N',
+    '>zb!rv8FA{`^;F_}K-__O0SL5@`FFnsOS-ZkWb|r(wVJ67cnuKNeLXr;$3BSmJh*Z(1JhbDaWkfW',
+    'D%o*>WJ2#u8Y$)+90ROb@<PdU|&zA0)2v7$}d$Y+CAg!d7SrfYye)?7IrrgX}U87LY$S{O)ILGq8',
+    'm5aVecCQX^I|dknHhMnOO8n+ZrcLM{g25;WzMw_SFKm1oRF5H)nCvjXfZ)*Xw@?fI9D{el3)`Ws^',
+    'vJSr8kQAm`fKVeRo|z<WX0Rrcs9s5YK5KNBI;mPE+i}%>zsoNo{oN7Bg=jY20pi(B2A{a9@5*E$O',
+    '09!H_UoQi)eWJ;>te(%9PKH1j#G3U5;}rJ6>vm2{AN3&d5b8lwM$D>2AClR@B|pF-`4hrmh}?|Jg',
+    '?5g!ZvD5dlj4wgJ8ro64Pe-_(H{VfBsh%<sDPqZzr~ELM}(&tDC?(3;1LK^V9B5{<@{=9l;hq(r1',
+    'B+M*VWC{N%B_Jcs2ij<+uUBL1|EklGzvOELoN-@ww{f$qV049L^(U55t_vUf3b=pdg<+xg9%mOm4',
+    'B|)Ch(ro!oxK>$Ua!%&f>RABX5K>5Z$vz-<pJimB&gJVb8}SU5o3O5^HH4%QoVXLUf=g~TwcFj|+',
+    'r3c8d?9Yyk(tBnumHFQ_aS?0z@25IYjco`*6my(+%;Jw(B^;bu%XFHs!DQtjlr9ZA}97gzXg81q2',
+    'GR!V=*XOq^f&}u@1Jhs1I4zjmcSvKJ|y$bSC*qf-D5F(Tq#b#o_aoeh;qBY3x1P3^1*$yf}!#nY?',
+    ';#bXXTsG!6QDJ8-hVfs}VGAyToojkNGzafNw<aGT0uqhdaMsF0jaN$hHU8=6ZKJGE^5oHnTD$UWq',
+    '8<rYxolhS>x?&wlQn|$EbGe_v`$-bF%vo}nu*~kN?H6qUQ$BqpGx7ONS?r~;!nEF4Cs_|`f5wPt>',
+    '%ZEW(l&LSWPBhgk3Ql;*wl#y01A%I{B5p)oH3aOY%hjqU4^`d*tZ~-PG6Y@3RW!R^sHU22&cSU((',
+    ')Rh%6gZO&_(=0%DS0(<9GA-UOBB>Zu*KM}c44v{Ztxxz<4vzWT=LGj=S?UJ6Y`+^0X0|PYlbHTPz',
+    'V8b_VlunT=z96-@vi`aFtDp-~;&lVp;?Ntmw1&?nJSO`PD3<-cn+2*62@KoXx0@SX^ZSwo@sNj_U',
+    '8?deA5{OF+IW$a$$=&-I+M*&^(H`PDvon2_YW<eJpx#88$kfNaA~mS1JfsgYSPY$%{N$5Pp024kQ',
+    'l11Wa3@u@6~)M!`7{IZ+<oaBH$gX|Z66CzNqtgrwuV<_NWGbHe-?^lk?>4*}pwjbEJa?#>v@Gw6W',
+    'aJuI?!=9{mIyg>R(?bIHkHA3V<v>CN=LEdkz>uEr>LlEgmTz(a!ZMY2Idu-Hb<C~_F%@|)AGCA)7',
+    'mCHbHe4r^#w-ngCV`Vt1+gBd#w{5ZZKBeC*bg72JMmhAzD$vL={YC^KcuSFEs!BA)!RAM*UGX#$G',
+    '167#Mym(0Zhilg+JG*%;wrcpgP3A@(8MGJ5e_zUSwc$$CGI!?t~N+l-kFwul;gM;$GA=u?Mq{lju',
+    'KNcTDQDvTlECcLR9(T3?HiQ1g{Mlq?>&y)0UIVHK2lA|u>@ny04*nAa>C>5hr><-A~5Q)+Un02gk',
+    '*ON0+-WiPobR>Ehb(>&dU5l#DEdxz48{=u_>8w>;SsWSRf<oJzC20K>mJV2-ZwU@_>%nNXRfsQF*',
+    'ar2Sa09#GXkpy@Wvf=w(q2nJ&`8VRewvQEqxY&^8^&~Yt*+{vnoAwK#_y!}1{7m^sX@lI{+RMbc6',
+    '!+#5|3eAA6rz3By?0#gqn*`pmQQjt$;>p4&`X&wfNmyxNF&+1B*GIk!>HE+UDbN2akP{mPjc_q`O',
+    'Sa_?03|15H>T6bLtsZ)XP!)jcN!+NhI702Z2IaT!(`8(+8|s{F^)Wq=cW<0erX(P1JhSFyQK^{+W',
+    'QDU)qqHFIoF-!)$tZqQIgvjfIV>qQrq1tak<zCJCC~JiN!0M~f7K_#(Ife1bL;TDG_KQ1P{j{Nz+',
+    'xcedu(a|7zy*&z=_$P52g_x_&(!1)yQtfg*(NK8x?0FZ)eQRva5iudO*);nmUW+c-hbdhTXtdM)f',
+    '{6?pUrS92*z>wy@>hnFe+b3g+<9SiL6IE1FW|nHx<58B;leK}>tH@2-SI2h|0oh1?q|!>T8S%>J-',
+    'Y>4aJUd>Lm1&H_lZ<Js-%!D8kROP|-G^<V8!?X91I0oTUU=2q8%K+;j6+l1)fdfF_)vU2<$aK_X?',
+    '`e!1jR@Y@kHK6z8{w%fK@ADdzBPAm38mzCG2*Xt|_prCw4Om$k#k7ors`SnJae*G@!5wlP}lXtKv',
+    '+<ssVW2WXp`6_#&KH<MGb%ZlkcKtIzyc6&^I?*j&I3HI=GV?zP{_$!YZ`fEPjy{#Q0_P1ammYKzz',
+    '(HD-i6h%9!fYZi)>xgub9*<UvmTPTyQF!s_|>P^>UCsA|neK!>C#M}39sf%1|Irb|kX#j1Xl;t~q',
+    'OJt~K_8)^Zh_OHd<gF^V{gCoh#u3)fdoUDAK<^${obj6Pj2Fqk1WitH{Q7M|g-OiU3Zy_1DdHn9<',
+    'jakXP<7W&I8I1!308#ArFiQnWC&JTebQhQ5I{2gj0I_RV0O0aR@87yL@8&f`xH8UN^!GE3Yh2>3w',
+    '19gf_~A*0XFtr#+t6Tw_OXZ?8=Ptxq^yQHc<V3<@kTMzph}lu_j~Z*k4z!N(I=+LYvbB*@4h$Ik*',
+    'aT4Bte8)DP4Y&TmW$F8}7EZ&7ohA2u1RKID8~HK~T1NIJWm!bvgDO;w-piaw^k0o#TUr>Y>LisXv',
+    'e!wv_WiUq<N{;;Vdh$S_0fQ3sP+?mwrY~rB=M&6+|IQv;}|3qp4O!e~@p=c3nKt``b*N^kq62p{r',
+    'eIOWkLL+<25E>+i(HF`=+%jR`gcUc>`Nt>_l9sn1Ls(#<KIeElQ&K;^vaU1$HbsQct1xa3Ofmgc;',
+    '(|M~2p2&BxNE(kO)k9lNlwur^Jo#?*~0d_TeVq*!}6JG>MKl!FlPAC=@eQ^?Zja`6YODkL^(sIrF',
+    'eCP6U1$uo_m<uu^GrE-y=Yoy+Pis;O`tnN)!Jis9yWoikuywQUmOBsan0!)Kbl#)|!>4#PUbIiLj',
+    '}>4^qZ{^Sx5oStmpR?ORpOiR0=|1*E*B65o2;z#fgm!-X$W%B2jtDJyP)#ejt|F#<);9o2)}Ly8|',
+    'y)fSFW0^9YY1X_+ePSKs@)^`#fbp}snswZA3HO~7qNlFwVimbO6l5!x?d+51HKn>$8SLI0ldTBbb',
+    '3gF48tzh|JR6{=vtZN#^8P8tooj)hOB|a;3o$REE9lctjAH9$icMkB_iQMHXH0YlhqqA{qt7McK?',
+    'f4~Nu1nCzgf2)G{1wdwQ|8tYf|g-m*(h`9Dip>s5L8AJHrea#vlIT4@W+^w;*=!SNr|f2;_}D0(F',
+    '-Cp4@1k1p}JBHM!M@+{1`^tbWWW3^6h_?6nYlOyw=z~CoxHs93W@M@5h961I1oYB5l}J2PXt%zzv',
+    'N4I?cfgk1Lbx>y$wpLw6is5h4l+bmV7c#Y(-Dg`UvbD-GEhJdOb14~Df${pKhw!)5^K?yT&OSs@C',
+    'TD8@^7L&j=)iwYXUc62b+q`Lng06|}E6=R_F&0d&+p&U$>4a#s{#AhcFvs&WsER3G3K4uIIpw|vj',
+    'YID1vu^#}kCuQU+lGlL~N~K%UdiOMs^^8GEln+2$iVPtpH!2uaz=re{C&rn42<yVV9!`Ib{*nK+A',
+    'vg^!hMfe4caKRWfQO(Q=z-bb>!0soLGx=z_{4`p#!*S%s)p;xN!DBnM*3Sm3(J;EAVEp=#;4OK-l',
+    'r}?>SAfoNL0N5WK4VSZ^u<&Od%GJ>kTu_&3iTHf8sBEvb#W^4yhlijX{8`$GJP?dZIsA^czQ%gTC',
+    'Rg?qQ=Oy4MdP!1VOS3v`EbRXlt8nO8{%#s3S=njb5itwiqiX#qF}g#ifp&zjDn=!i6ogYnu5O(--',
+    'HaGb;alsdusbxb8$ZIiQec&&u(xS&^mCG9{qV%yE@W;CtP3$SP|TU~(5YpI=QPJC2jwPP`-E;pOG',
+    'q_N{YU3G!E3?U<UYpsw^+O7xy#vG8<mEC!(s!#3p9KVK>Z63~$8>$_lkiYh8CX8}?SHhN?E%;HD1',
+    'A~#1*$Grwu`q`naT_;lMX1#}Z7T@ar<NEjHMn5%1vT_R%k&zVT-GhL<DQD{>a+o1D59j$xC-6rxY',
+    '#pP`cv_TX?O*P!6~|>&n19+vrTyZl%Pb2JT%}Q1aEiUALVq@yUy|(hRh^oH7aK6QZU8SA+&3witc',
+    'E##5?_0rfQUug~xM&t1zPJz%&e(GsR7{*s<)HIo$SCg4;J(VvyaDZCzGG_|e%xW;(UOiieW6NEo0',
+    'lJq(suje?}*|4F9V&#Y>JyNI*D-#mG<Xr>xhcIi3A(y^E{I&8f=RGQ~IE7rf%y=I-;<r{;M|Ii}P',
+    'kS#poBPdf;ofF6OzB_Y~iEcB=Q`nO}RMl-0UN!WrekDTJlERqALax<l<Wmz{Lb=5dRhW+{&|PF2(',
+    '`}x+4h#9SMJVJQ#UWC-@Jtudf!*qIt0<|tctgIjYla$VI)z19sj8MYRO*R`*~LH$b_6G=rD`Uc8%',
+    'WhuB`3Gi&dl9}s}fd}mtDi3MDUye$FYGRv?!}UjviCZ_rA~_TU@Le<Ms~MMAme;lNReM&EyXuq4S',
+    'M5qYE4eg(}#MxJx{;=AB!**i<24E|RqY!a6JtujI7tP~|F2vwh8J8cEcbd3w;YE)~E>M#IPEbNJx',
+    '(rHB{c8Y!6lz{}PrwbktqU@WW9`I)3(g*<gI7XqSXYYj@nQ6}yU2vsild6?AzH^eT81D3Y#0X!H@',
+    '6QCHfptS#qi$Sn9iG$!IgqkFrKtA5HyBB9V=ni;hufM>3sgkAffvzt&zEm66?a@c`RU?kA%!<EIC',
+    'l2A6Y{4X6WxGU$w0Et(S1Ln$inrc8*&i3+40{tt1@S;@L{t}u<vo07A+J$2_tQAX3C3Dust%Y$T-',
+    '06rskNqe9K2F)8IKfOUEQO+e|^cMLZY2oN_#}c<1~L@sPzxuqW{C_OkN5gI4G^c1ZQ@%BbarZ&tx',
+    '8q4P%-crqqIGLT%lClF@KVs7~aCDVYfm$)7i7?MJ>fZ}ap_!CF@0IfzW*D2ijw_OYjV(nzM-zoS2',
+    '-RH$6n?Vx~oW;d8+<g32Cp_z~^B&-fvD7k^)SHxb~o`4|MX}Wio3>UXz{gx=W-c|iO;_1~pi*bEm',
+    '3d~VGNnx6IIn<OiQ=zpg-PjpODFlf9#1~9klB9r(>wb!bXnVEjDX+sy3$A6O^LyI4#p~vFXk$O~h',
+    'Yr{N+bk}-peQA1|Nnq3C2>6DIsLA~T=hM+@Ej-m=mgRR^o!Neb2^QM<Q1}^IP!fs4p_Z6#fZw#*?',
+    'AL%qQR-|bnb}87q|~4{J_oH50(=B<AoTYXM$09oUs0WYmz?oV6U00+coT6?Z$Il|EH(W@RJ}_rtB',
+    'o2-i<Qmr%(I&at3U10-p!qtCC5jiZXUvd=i@242Jj{e2o!+mtjxiNow7pmD?zVDC=_JZ2eQ0NcY#',
+    '^fCMZR^eAHgG!{_>?Ej=Ct2w?q#M3SHAh?H_!qj*BA8iU(AM}vhaIz8>!4<|m5)4cnJOMpDi|+XG',
+    '0BCdt^w7CC!pQMK3YXRQe(_BBc9*+X2Inc26U3pxW|}8#t4i{DJ)%8+@XqR2>?&o?y5{4Wf)$S54',
+    '!7!>KU(3(RmTyzxCa+gCAO<&Zvo+q&r?g<eSK52seEj^A6OK-?TlIhJFOH*5@HlTN<r*fJVWg)u|',
+    '~;)Ol3sb3v(TL&#+@h5IgTssG&U$+|4!pOSy(v#6v)A*)nae19Gr`3&o3q9cE(jM#ei~yJJw;J!|',
+    'TfjqB52!FTLD;@s;FQoI|OTW}i|6`$ia9=|692GSLd|5nDS;nmAjeH8ws&fqD>J2mhlDrvhK$R8U',
+    '{K|7JZUWBamC?`&GK59H)!=Qot+DKQZPz)<xlWM~!0nC<NvqszQn0vO2=baA@=1GLuD@sBRn4ScU',
+    '!%4b3<?Y%)*{(5;!E6C}O)uS*Wtlv!YOR7^D{>{W(g46jz-t$k!VivC^h){z4df~c)e3VH9|8x5K',
+    '}&&CEEG;TZhM-0<B%EH2|ti0i)1P_xo2s+>DI<>|8=s|EHTUqhzX)vE`zbbr(~3*EsYR>h^lv<9D',
+    'yaQ1E^zfADh}n6NY$IoUL7<5mr9UUVSYt8VaVFuM^K)poSm$Yg=X?N{|hi{o`OMZ}}2n({m|Xa>u',
+    'xFwI~w@V{>XxB5gr#QLGB6NUy07li>|p*(laZxg}<kK8O{9B;hX8_Yd3)F@T%F_Q!)_X(B<x(GPA',
+    '30w35#Q*At&2x+Bwihl<(&C!okdFWOx?1gvLu()VTasTT_Y>Q2fRjVJUkcsNCuCfwK@40?4H1kJ;',
+    '$pDAXS{Qm_g0V{biJn1w@ilL|aq|MiHSiYq`Zf2Vb+RQtV^lR-a|BipHlR@jqJisU?E11PY+48im',
+    '7o%cxt`kKIK5lG$~3*%)(bX~OXIme9G0%as4zW&wsS&}O8RF`c5H1SLy-Pizxa2NJYNJFsfq%e0!',
+    'mQhHY$pf{{waWcW83LUP%$NArf_^&>{YuTYMByr;dNA8ctzL9|VDrA$U-GW3HQE5$X6^?OUXRGDf',
+    '?EKqKsPZnFK;`!Z&Sd06uKg0SOt!X6$Z##$U?5}BqTPB7dedeNpH29gUMpd3RVwzgh3CWB3hoNma',
+    'rk$swbPOEen-k;1dp{{~ddWz$9+@(x3E!#!AS`f^=+t(2eM=V_|B?dLEmbx%32f9ynr^ERgTNwK=',
+    '{O9t!{7#ys{WJ<-YK*xj25DeX!;SzY@9Uze?3?OEVt{_E=BnHng>OqrRt_ZFx4fxY@7yEcy?G-Nl',
+    'sp8#8y6&se@>{UR@kH|QlA>-8OLd4`*M`xdkO%t!3{Cp8*|S1Djb=NOx40dPNC3gb4|?I&m|MOf8',
+    'v$U$h0L?9*)#$u6zKvjZ!;q6<gt<s1KPv;Z_9G@I_p6HW<}xxKp(ZH`T{n>v_^jS=?Xp6QL9gg)I',
+    'm%&naYh;VjZc58fGg;e8BSEWhqz@!LBT7r@)chAAyx*~N<UPqQQ}y!t3<O~kgbVxlX&Y{P;5SD7G',
+    'yF?k8mM`?0wL}Z`JW%zT#-;kb-DnC?EjY*6vY{rhbu$wLgSLKQ&`dw{;_{t|qJ4JqE5J@!>DXH-p',
+    '@)`MdkG!u&;KXb+1#`WN4bWY<;+bYW5`Sv#1ldBH+j8GE`i*x}P?U$3K>X=ehgDeX{Ce|^(sbVHe',
+    'i?Z+Sj#Wp;6SbJALE2<_l~IKTCA+CTTI{>V=5eydHrJxLFAr^U!L<YI@9v26cp!e8H?l$7YpI9*z',
+    '@9f!oYZnOz0-PGdmV@%Wo~2=d$z3FcktQ=e_N=QMxA`6twF}bS}cF4+I5oY>^9gg|zA6$i`o6eQj',
+    'X|v>)*vJa<uf#N#2D{Wuxv1i^XT-YbtZQ0ND60Pg7B0eD<yU)k-cZLa587qi5#^Ytf^d(^IU*H90',
+    '<$4kD}Ato_)l=X=Of+nOP=xb~3%3h~}$r4+Iy^LRD`5TTK^oNE205azyKgnVRT;{4>V((7;O*G1J',
+    '*Hw1wlcNg^X(XJG&k|>d6bB8j&(ed{S^ak=Q1>SwaL0|8pUC^A+OEy54Eb9jJnG?REbE+wuag<+L',
+    'Nxl6x}4FP#GfQkz|f%F{)>MXN{SgVNsUXJ0-Yv0gP07@nY_}pdWAysheyIYk7pCke_l7Sq;jUn5~',
+    ')oELg!-D849t-8GMg8>nH;z(tDnJPc2(ZCVtvqA`B={ZIEeI!D?&(5GIWqLMLsmOG0lph@WS@6PU',
+    'VTEB7?%bGS%ek7DYiL}`|>qg+NGV^a8!hx(UrV8|UjOmDhvDJF(R9FV!fvR78410RO0>0lj}y2T7',
+    'Z-1=qdQ;vY}el7G@fJyQfI;#Q6O|*{G_`z%x9)t5wxD!OUG4sGb)vm=0T^cj8W1SIQeOI^h(I!&E',
+    'J|O%iRoR)nG3y1oY0ITjKFgHKQm&48SdSGhB;u15ya|X5cZFg4>Uyn{kVlIDMbhl^OZZF{5fpIKh',
+    '72cH25%r38NP=Zx4Kp_`g4l#A0e$MaDNs&u_ZVpg4`dvWVUFgTY}JlvOdO)U*zRLR&El8*esL2Me',
+    'B0A(v;a4GQ*4&R#f}j;pN2&4fb~-$wz<SEvNHPq&UsK#lcWPhc{CZSTcuY$vIuJ(T81-&n%>eqP9',
+    'US^T(8`13SN3`)zu&T=B{*oV$g5Gxcd~$~e08bg(Xbv~?~B!06Xz*=T_yQjG#V!sxKXDP*{c038U',
+    'HUaFwkGU626fn|Z#3QcVru4AiT8<|BNI^<xsrCJsXW?g)hoixPIOBYBXBi}24OyKU4b4o`)9odC>',
+    'kg*+2Bx}>6#~UWq%z7-7n~)Q5E7NrYiJ->;%kegg!4~=|3qt%gy)-jC<jxB}{`YYa`y8Fm=6_i#w',
+    '_Xr3O!E`y3P((3X!KqULA-2w|8jdJZJQeLUSs7d!ZXJB04%|L)KTi68%<J&dK7rE8oF-hqKfQ>he',
+    '*Mi$yo$^V)qGKE1EiP8VMhW1)Uv8t68>4#98B>%!mfXun`dG=~e&Q$JuzGZeDqqr&!a9L`w%T(n+',
+    '1++NI2SP%^+Ha><NHp8tP<jf2y#s}DZ3!^T<2%mcvxvvB~lfl)3?Pq0cy01U1j%L0rSB%4#a2|4q',
+    '{TF|NSS^IZcWZG-2)<w6m<?G0d!7L6n#?F#SzrL*{_n<H~d?g?|@O@B93+UcGO>H9b49H0F4OBq(',
+    '+@31RNzL>r<u5hNx+}ezxg(6V0K(wKn^6Ddm4k59;{Zdj9sr`9FD$8$2A~xP3lmnZd1B$qiv(3<@',
+    'T<>Dmp7Wg3=`5>*^`BzzVm25Z<dub@#B_H25-_RcN?5cs@6P!{b-PQEE}~N79Su6H;a6c>S<$fN0',
+    '!gbcG;%a(O0S`oVulrn70b`R=6M31~le`;U4r47p06;9`Onp4q+UII2tfRSx0>Y-hO6d0y*Tw;zp',
+    'q4q!K8Ws?{)ni}3x6%$;3Y8qonJ#$uFo9(R;HnfkUji=F;6e<P%$cq^7QL5WtW?8qSx+p|j_<7%}',
+    '#eCzUsMoQcFp^MTy^1}=D#OjVFB(2zYLkt@Sl0rY=fyiuB5h)LI7lH$#I}Mw;)1MM;%9YN`s3tm8',
+    'COM?t?EJxfVB^BZ{(o2MLBajByR_hMyt_eTV~GSruUEVHzJpenu-C^-95NwIZcJ1rH*EXw0&8Ej|',
+    'Ej+IuC0AWK)?ABc5w9Bx2q0{Z((ak$zuwD($$9RMW1f6e$)-HCUX<}yE4^Xt%1()E&mBN$0`05E|',
+    'a0~hfY_H8VunAz-27VNF^UoC7qJ#LFX0ffU?rsuE{M|B$I{HF0Pp}6SW!>t=^B@E9Y60cN7Ll(}I',
+    '5c_U9(a%KH?ad3I?{1^5a~A-FY>wk|=&zKF&u$JE~hVlDvOXn*xhe~A;wWOayynJ*MWkXpqO)?P{',
+    '1<;KF{5Vz?+ZeK0abe!Dc0mD%Y3AjN908iP4y`{L^ZH;btzgpLjAq5S_KI&KPqlH@pDi^2T&@iQE',
+    'uTwee!Z!IV8ONt~M(fMnrIerE7()t1CK)eQF_)WzU#=hJL2*XCWG!~|zf8BqZ(`13ndIONNrN&D0',
+    'qiAnpR1-1o+qls`<A5NOgy`c={IK1v+r-sJu$J{HM&B#4>)I=(dm`6S>;|{-Nef!viBsQQ!n4mAu',
+    '~ntAqW*vM^pVBUay&2N&J`fx^iWf#Hpsx$Z{R*IFMk9b45p}cCl+Lu$&EDnYXjxw&I5f3^raBe({',
+    'PqZ}NEp08%wzf{i4uJLIYw*E|*97{TE<sfZmS&7k2_@+bxjz@bSD9eMjXtP<(zT6P>rcMLc<pO0C',
+    'vmMCFM8b;XpL_}0Q!<th(o%*1zU9}dfk{^|u9}rF98wOV;Gvp4<I9^_fkF%S229H3f8jT+51@|fv',
+    'jD%Svh&9<*Iinz3K#fcW=d|8u8hO*lQD+rms75fTLgW$}r#h)b3b|ZKT2+3mo*lBGic0P<KCxCvh',
+    'y=!$#9@X8Jh#fC&?_Y;ZZ$<1*5P$v>ckc97R{e+ur>Ha_96~LPDh&x1)5qaX+L4D9sw`cOIwil=a',
+    '~GU(7q_D8v0~>e;C}8krh4NY;78ZD8kS>@+_{@u<T%UGBWq4VqSJx0Goh;fwI9r>WVa~t8lpp&L#',
+    '^#rH05utDSCfc9Ilb{*(vwjdLa3s0h4^&v+9nsDP^$)3fo$#T8iXP-J<51hWKl&~1eSG%A}wOKxg',
+    'Sr8g;#A|@Con5i0U*8b4vYX>T<oLen^8f*Wcw!MrY%(w4YuGOuBFMk`XdhNE0^a7N{o4e2(X(vTX',
+    'fN#UaCAh<uL-}#^KfJN?)<VKb`n+*8bEvLesPL9&b1FacfdaEIr5}$9LiPcvigi%pX_x!S4RBn2k',
+    'vu``QG&#-5xWMY4@XYCsDEEk7-+D5i|97Ni^L2;In-cJ)i63Q<HC@Q_cv}@ojrO%)xL<CH%TJjPW',
+    '0UTLXkHs_%Hot4)^|zRz8Wb@$mGO6+ac*#W<vWx&g2=v^N`3%|GmXb?BL6Ktkkz8UFrHl_f}X8h`',
+    'nXVLju&nGv8S_UCkjj(k3=h))mgibvr4!UC?%!L8--h*Ajq)wOO$O_PPp*x_Re1`KTX+;9Hrmzbp',
+    '3opeFv1pC)XaY5CPFL`kB3+bw%1aZ3IdF&~)G9dk*H02@_hynz43|rDWtixj05);#kA92{C@?{Ol',
+    'lVNrorEU~oAe<djtNEUm3q1u-;LCqgsH*Qqa<lORKyHWvx(?_6P;WT7r16zZ(SRX7n*urBy~2im^',
+    '<Chmpxi{{<Aw5JBZuWrpOvV;cMvT~0@6QT&&YsC%AA=L)Ca7L#rg)l-TT2E^F$p|V_P@}x`-tsbD',
+    'G38JnjtD`Id5)YR`9aD`@dAkq@Yq1nVK<WB(Pi+o;3W5$k>Q2#?vh6Qs&u03gPfqzw9ZmM8<~MI(',
+    'K*qVvG(8u*q9$~H4syZw-s;D3N*6SF_)t4vifquYxNmbbF;FdA;1Y{R%2?dT5(IH&yOoF?_5kU;B',
+    'mGt%T04<t)3MLABsV2S>2*zA*eW(>$_5X25z+x0t&?-_DE*v^!MiI$>V$b||%y!xyCHg(yVN7+eU',
+    '{@96A{}&t}++#;nQAA8&9%9Kq)<TDjKZ<p?RYwKCRVV%&Np?@J{ibV5N(uL@JA0(Yd3(dQx$?>Iq',
+    'npUxZlzP<glRV;1^NU!Dz&18cS>pb@^St-6Yop${+DGbWWc7i(Esj$VU?nGQ~IJwxtN=Bap=~B%h',
+    'hx+48WF#W<zh>n@j)`_2j%YelhmIz0`7}Y#Xp=JT>UC-j>aLz+KNrlA6Hgjsc15j%qu%v!gb2F(y',
+    'lY?X4s#N2~G|E_IhAR|PzN$|x)pEia$+RwP-rdRJNGM#6e%!nT`D1y7%>)UQrfnoJ)R@Nt$f4N11',
+    'z8H=75_-eMwd3;Hi`dVV#^_)PA<O(UJrbD(C7_xGbc-G^~RU6A5c=x@9kXch9K7*l^#Jd8<UifDA',
+    'XHj&(Gd5uytMhiK)cv;_LKGTqp={rV`5;Lo5}(8L*7-e(Y8TAj=mSV=N!8;)=55YgyDve)Dvc+fI',
+    'cS4Pq?9J)^GCnU*gmMU?iT2|dYWs$zlMd1sH%}kwtlim&98or{2r1lS4=lCIYGY{6Tk1p^A@}o1%',
+    'da0Fk8`!Hw!b7@=PMjDh&4$x%GymRQ);E43H;TX=<cljQ;9WSe#(0P+E|gF^h67%nKUuoZlN@km{',
+    'IS4S6dN^zejF&c3G7O<hU!#~9dpffEqZ*ljUF?nrC7m}{;tF=uf5SG4jL-g{!KOtT?^l||$2+EJ9',
+    'bn`J`6QtEBr27wPkUa<mz*JbG@uc{2M7HsVg`v!ykM*?$B<o&vV4!!M}91;4VURT`FhP|o*JWDr+',
+    'H9%jOR8#QKf?!X{pnQZT@(;<ljgp%1Hc3&JY{14q2Sf0;xBc;-B*J_E8&-Ht)oCb6ysuX+yyAGZ2',
+    'TH$Vdy57qVKiwA7ME<W_bQV)G1!@aFp4g4L72#?@LsJ63Knf&VU+myxdH%5;Q1#W6{^eE3Hya6nt',
+    'cTHueSgQ1#Is~@l{3AzbHbRj9sBh2aC;B#?U4Vze6s`s<U}#6#s*?5ge!GS2V&tZ<b$&)$|wfJg%',
+    '=`i*^~Ud@MsC8NK{glY-{aaREQn2a6W#m&P{BE`m&Lk{(7Xq?m+4exXH9HROnD<QUGy-P^|%2HF%',
+    '~7)H!n!>EsG7h30XvyD4sRrP>LY%L(iHnz?K1c2Sh7t$uiKUTNE^R5jVSksptt4IQ-+3Ar-u~g?<',
+    'QOjl-;jT|+GlDKSc!WarfDjjzwqm3^d7kT7#v9P|r2GhCPAA+f;%qtp)|@DjM|y4PNV?{ftuPRS1',
+    '*@KjnI$hSlDR2b{Iw^Ess@Qr&V*DoA*YM(7u%z9`+(^kbUE(+0&ME5A=#Wk<E(jGF!n8ZlJYqQyv',
+    'W?HI@&(;eUrS&qnu$6`^wy9l3`o}Fl^ptUEs>+M+4MjB(5QhcnMk^mqMpPk5~7BA<y2I#V@n14Aa',
+    '!p@7aywS6L-nOzQHn_GkVvE4n^WR#nhAZjaz;gHlF~DSdCR`ZP;fjut_l2BT)p8}O;gw4?LWJczF',
+    '>C2i~iJph~rX=eQT+sxIvfKr5l7%v{1y4G+RB~85N5HO(a`8~O%CO6+ULaaWxvQe(2_(gTCTQQF9',
+    '&$RBB=i7#WWQ{7MQ!_mCy>p4c)s}o#w@>l)SwDS@2iO|p-`OA&nst!a1km}Yz0oAP-Yh+~RP{c}y',
+    '3<t}OrFIhD#d+MDtA2j%z*EDdG|bsfVFji;hTnuoHtXk>cXMsx|c#AV_51=y!4C^4E1hhy$HjGN$',
+    '2~>Txt<ZyQ`L*M+Cn2@C^g&2soM!&sjL;qu!23!2}m<r&?D#`jzMCI*T}Y54r*)K@4w|ba>FuWrq',
+    '2)A(TSJZaZ6@!9k5MP<CHewR(3mX?_dHjAr`q<w$aV1N$OSEh0y1`;7wj3i9M6rN^YvV$1xASQ;T',
+    'KXUE}n9H@g+(Dtj)MO?O@Vd*&?nlu;YDoV!$85?Eei!QyzrID7$vM*xXLhGCK45eHvVjpH6%K%QD',
+    '6rOTo0Sm`H8!vwWIX_$%5i1(ME0M!=^a+gpX5r2br3RT<m3%57qG&v%lI3L?HDEdlHJ)jlV=G0;q',
+    'rjtu*QWD4)G_?gO`9jE<<#}jcVrA$w#eAkS+^g{*Etfp?Wr!+0jJYozQ6qWHmK&Sxvh!o&GiMeKO',
+    'x3;hL(9lFEZmjNjVIT-drp^RW+Ry!y!BO3E$hR;1Bv)IBdk+c2eMV>qgd3u~n7`%MatRYgvNu0;K',
+    '8aQ~1X$p(ZkH`HYa?Ex&VOW+lGduLuyKd*%CUeRu0Y6<;=|%BIFDKk$3TOvb56g`stHJz1;~hzzV',
+    'AQ6%W)CNpHY$V^h{9{t8tTVFb0{B|4@prC^pXC8)~i?*SY{@Oo-8w(6tjIT)>s2hlsv`aqe$^t8*',
+    '_|C({vfmOh_hdJ3r>>#$>umJ`)5QV&v_AXJ!L^;O4+NU={6$sXJ)7a2{ommGneys%f#q+pp?Z*6m',
+    'cMFxsyT^-fhEi7+-K6$Gbg$-J&~o;aG@3iH}#~SQS3dOSq=V*_Svk}`OoDg+bHd-(U<||PPiHHCa',
+    'Y_wVSn?G-J>dDTh!dK*(jc8y#B$HtLqmpACj?9wulpk>xkiaVmE2#_f~N8ZfhpN!?h)5rF1y+hs{',
+    '<w(?De573l-KP8`4R+X$7xmgi#1a6o%bdj@Ih%KO7Fp6c(yAy%Wwol6_`w$+YO92xnqjuBrJ#3;K',
+    'oZvX^>%Hi9G*QvMRj-f?w<f6*YC4mJ%XkG0jl+nQiI&1~nNU-C(Nhs!-1LHBP0|38p8se_p_H!lw',
+    'QcqIt(4~^@V;EP(`S^yIRmhZsTLM{byoRFt#Wr2z{toGd3}+>GvlkdQl4&#UH!_6oug@36nTcfSs',
+    'bS_Rs5xlY8KR|(U}Hpy5a$i4zAW9XHb1rvM<v({yRw8^w~jm?@{;dJ?K$K}Oet4Qx#~ZOY0ac9E3',
+    'UR8$nSMKN#6|{t|tMaP^VUAya528&PIbBebb6=*(UBQoQN~}yNj$8^X^N(WqPHUvKO&wGMjSyqb4',
+    'L9eq#3W!!LP1*j*$dZCHJd<375)8C;aIuNl_$9gxFeHJLUeh;h<SUIjJ^199fSA|r`@ACEjrfd-)',
+    'd2#PW6W;5*VSKAL?tOM|!uMj(q+_MNEzSg>yl_Xm27Hg<?pz4@9kzJis`qqr-gJiz*;|I}LVRy88',
+    '?KH8ml~(QHiM#=1oHM3Z_|?_3kCcDi&cN&+Y2q5&3&noLwWb#<qo&#(ogpJ$cutd88|aIy<j-K>)',
+    'YSPzZB`st6q~^ReP3h57)S&PTimOyg3ILx>|<NoPp@R&EnvRwmJ}wdWVYceg?v{pF_@Mgy#x@FdK',
+    'ppl&Tsy5zEGNK9n}nq4HZP!JcO38<XE#k;soz|hiO5NMmN6z&2Aa<J(bM8fM{XXjuGzthw5QjEL$',
+    '+ep|&0VJTsSRVgAapos`{^av+!>=Ki2&hxO6ewx2R9IXgh)28f&#L%|=#L=U0+HrFj02f{Hwc>9^',
+    '5zp0-I$!Q=NPD4RL$8^r*j7*y!p!Zj;<0oN*3FVv6l{jND@-;4@4^EoXhHs8sQt~`sboRhoBoAv9',
+    '%bJQS(_dQcTT}%0H&{PQX-+q85&e0(Q&8;N3;-T!ICR2jx7@jOGaz>1mdvxAeuqvL(Ush_;NBk7A',
+    '`w}1v7g4>Im1gh9gDpo^qgZOElKdLU;5zw??7}vvei}Un5x+U*9a6r-KRa`<!$7_eh8rmZwW0Me`',
+    'rxK1#swqB#l^%o`of!HZV&2^b1O{zd5cc8sFVzLIE~yz0_~+nX~aql^<S(mlZ+&@coryH07$W0(X',
+    'eQ)nV7ViT?74-G*2~JNbjn$tQv}r5yn_MVeAx-o!ly{SNJ^y8@8CRPHLSf$)>vt+5A>qmNuy`YvQ',
+    'qEJQ45Z&Bj`6xPJht}~rF?s=Sa2cC7piq61TqcdMuw1I}-$xq<e?}6GcW01B`@W^b0fC0wxi+}Is',
+    'B}r5<iY%?AJjHkLkQx;~yvpW~9t_;^ecyjd4SsFw3&cmA#qiYGqjspbiN35qQne1~B1xM{38<++*',
+    'ZuUs_-C;mmtS5)Kk*Y)Dl_&BAotl72tw{@i9(v_tb>=(lD5YoBw}WCn7UU{8_HR3*LJaDA3HtX0k',
+    '$XHFA3n{WeU=D{VkMn^*;uV&m&1a?mr5;to7*QYOi%pVrIDoRI)avYeeLKCQT0Y0?#y3@$=6z$6@',
+    'MG&^*i=gil&PDf~DoWoi>9WVj*C=eQFO-K=PkoFwy-WZN4<XNa&;;p~n8f6uFa&a@dPK!ZcQE71<',
+    '2Vkx8S{Gk`A>F8~M3v)42n#EN$t@*T1=9wKf>aw=xzPeztQ{=%2n<+D^T2%7LaS5%TZd|Ks;BjLm',
+    'OR^`$V<lnj&>>$a*Ec!G#DLfNKeC#d;$8WBu}D(Ll(nnO*hD0Hl=Csc2nKKbs%eI_NlACdE1^Fgy',
+    'exN)I+==)5+ZqMt2ufdS|;4Opt*ARCzmbk7<2sJWA_52_JLq^uU+t$HeU!f_g+O9&Ew^L`mG;;YV',
+    'O?<;oWuy()Ch*zV}mh2)OIDoKN{f`+@t;)Ba*p>XqNOKDM)9_i^!LwhdR#Q3vBER%4#!F=bR0h>%',
+    'ngEwqBGUyMrL4T$B+5USZc2x`exXToKMs__s0^%-?JU}g4XG}vnt)ffK7%IO0Y_Cs{IM)AZe=b^y',
+    'hZg7DCQ^v4$233khbn=s|<PoJTkd0vJSGt>!rk4AiwYR^);6b!XA9ai>y1=e>j_K2sCe1(3gt`zt',
+    'ULbTzb!Pr(Qq0Sd*1qKZkhBL05W;&NdOPA_Ns;9)hP_3ZG$R^$mp$JB1v}|-{2l<!CcwLnH4})9F',
+    'P73grhuF!E{cY{lKOswYFLDI<hUMh)v~kv9=Nt^YT|Y5jl-b_o}j7vg}Wm*W*f$rh+Yr!yzamd%^',
+    'y#I*HgAV(6K#(Vn5*^zr8F2SEkF7{t*6P1dGxpKB9Te+FR^yZxh|fK9Xs{yLG%H+n|J*76{f5ENH',
+    '(CYfYTQ=|(!!pShb`{$;=Oe29*}5@ms*x$!vMHycG_@`h$9JNf_W>ROHon|MSbVD#477xQGH$Ve^',
+    '>RVn(n(vV7hD;y8ZxLDY`Qgk``4D8epKR~O*UcCt<F>_Rjed%WW-Aa-mcQ9ic)@c++U)a*h4fdnV',
+    '{}C2J0P18eE{ar~Uye{?%e{mBh*i(0Z2R3wX|dCKws13YQBBS#eQokgL%fc0;Kz^u&lWLL9D$8y5',
+    '-re;Ta3DRfaMzkE|SLf=x<IgwL(9V@l&#MONf9NF^ETXV~yhSB_R*{9rCu=JHayWBt;(0JQTa<LM',
+    '61DICc+*@i2RS&{XCYo#IlOol<>Ayd)8~ryZ;NwhiIeJG+ZB1lb&!ua&72LZ(;}R^9wg>g?7;EQ7',
+    '3K_c5=VI(lEJfvj%0G)Xb~$mjp?OuyFdS+`z?+n9&ki)#!8H1E@}ZZ?!oNci~B4ifKra%hV4o?)l',
+    '5P$&JhElGLY?*mk&C>bCJcbC9&1*4Z#&`#w4aLSA|AN*)_B&R2$IvdXmbsKEF5VMi#FG6eKh#%g{',
+    'F`fCrNeFHDV|x<FBbeOc-%5_1ymkjPnU@p|=3~3JAO#~Iy$I<?9x%Z-xg<y+ZNSNca6pI@WO($ey',
+    '*Z?|DMB1H6>N-4S`mdxy$ED9NzW|$KslY%g31o#`~W!fa1q!!*-rAB1=&EE3^0D+9(6^s1^>;NE`',
+    'gY{@wbH=@~6(8)*X<d8?oma`a1vSGYKQ6ZIvdpVk7Hz+E9?@xG$b}e*{RaJz=*TLaue+Q`g}>D3>',
+    '04h!w+^>yPN-s0}JdBZqJ04Y>N_wg*tDPl*=jRUX(f(TeJGYE2>InmPZsgBpAAvXdRGnjh$}&*z%',
+    'BGW)#ma6wfc1`9XZs?ioMxz(sci$kHtiNGI!(mw$2$d88*rTZmu$PFToN83~hmsAM{wAjD*!2~Pc',
+    'KjR}5nU#`%&=ORvT|p9A5CfCL`v4B?-smSEFFk;ru$bl@g#g?73~-mY?BulYAMq5PZ_+oKb2ZQ=n',
+    'UyQN#Z_A69c0|}oO*DWQDzs)!$&M?Jsgf(t4Dh>qhe|j!)b^UuB4zHT(%I>yG3p5)xNB)T(9$^>W',
+    ';};kOv7a06~P_b|$K~=<~FsW?oD<Y25DnKf>QAv4sP`-N_TkNTqq2Ziu1nvN7J=A;e1Kx^JiuOum',
+    'RCg(FxeCZwp8t*38DHw6jKBuK|bMj#*_%^Bktk}sr#ibL1qonX1T-Zk3Yn%AtD>M_ktX1Z2|uI=S',
+    '{H{UAm!w@9<=GY3J8Jf)ya0U+m8ZERKxV4vr+||BNWE@ZiK;!MQnL8~lEM|i{ck#9@42{BY6m`i8',
+    '{U8UmyIs>(`~CzkYoG@^yHt#AXko{qi+w&pOgW}?WY5}8;g^Rj0o`L1sYG?)N!RM(k_20pE*}2D-',
+    '2=Q=I+ZH_cHiQv`amb@X3OqwkP`r5O@)Vh%vFW+6;)lDBo8E0#%nC>0G0w$>4|~HBPO40KLS4wEK',
+    '+M+y>svcQsIVrF;VrWe5fr?dFtR=#f^rf3yIr39q^S#@=qIHma?O-ui~e~SW42t#=q;4okt#?2$e',
+    '{b>x3V<Y2pvN*=U6sJz>+^s%S;Ohk#?zNe}Kby+!M%kZZq)XfJDb{>Jv}KuNppCTR3^XWh$QKOEL',
+    '*#RGs4Xu9TAaBJapR111Hlr%MZ`QBlR*b^`TKSXytSQ`{eA#(iusI!!yoTWg7MMbA_I@BpV<J(ek',
+    'pM=z?;07n^15>4Fkf!H(^1L=4>~RfD3xkfc>FNG|(}O@mzD?8sDVSzY_;D%kha{p+Se%tyZxyL&8',
+    't2r2p~W8@r8egV!s+BYSE}8OPlj=EzWYqOd)lq<`49^B3~S<X6=2dUw+5N^cHSP)A`{y^In8bvhX',
+    'DjaUYG#$1zI(iBMDGxY`7I!jw^JNOVPWOueDjMwjAc~w)EH<twsGGEZjZK{z4Vi8kqbu_6(p-@&X',
+    '1Oc36A6B5|P~vnWj@JAvkb9z6BGZM@zPF6)eI3^Lyn<b#<oSoUn-QescRQHQ7XO%Gl1L3YZZqvg=',
+    'OQ04rWy`x5|*k<T>QCcBaxd@T+f+!F^6z%D9K$tGJ)(f=}eM|T1y3&4OBdIUxWO~Q^eIk;-@0mNX',
+    '?WC$eDb@US7z3N_A(yX1bV%@5q{8$Iips4|Ca{oOWzE43ZHugR(ua<#N`-pXy7h!utOT390BIU7S',
+    '&=>6GP|2?k6ZIJD1kSWEBhd~K?%3j)l_;!>>qX*xL($UqMy(#dG-O9{v-(D=bBB6wizf%J0+joS{',
+    '-g&DI7dt%!M`(=TK<u(4P6M0i96t6rcv6^i(;o6v?G}k7}lU_nxK9qfnXIUb-KNHXT8^$CAcT<<8',
+    '#{)v_|bbk}D+w`HPEPU|fxzZeQm++@zD^V=4B<mtn+{zV@YX(1fFH#s}r;6czGke|t_sBz9kvPg*',
+    'p`y(S*;-*!yl$98?R->iF9<!CQY#3Mi)u!U*4<9sZc9UTRy=$^vHIi33Pwi106$F!^!jEi`+N=)e',
+    '{fDYF*gIL(Z}Z+;Ps~@X=W!MgO%&c5AF14fI)~Ln*!=WD^*eY+58H1?`8jV13QPg-jv#2Txv4u)h',
+    '<pc&6x?a0RpdmsZ)BtsEkn5fNR7*pI?70vo>3eTpxG>yVR@Sn0WZobA2eh0##?1f_Z?()xgKuo97',
+    'eTuFEx93b81{-0}VDS7ogn*+H_f04Iw#Sw~@}URM{U&yJ7n)f|(AJ^gn1XQtJ6<KjZW5gS-!&9jP',
+    'j)_YyI{xXE<oF@>t)NGKQXk;7i0z^P}hxJ}3Y^nWQY!?m$YG<^T8s3gZhJUYu*e1AsU!}{FQie?l',
+    'H8hOKjI`$B;_?LwR`5R%pfsho}n6PXywPbmiW*Fn=icP#CccfCUoc>spgaO!<(WZud*;9s#ca^E8',
+    '+Z==K%=TyJS5%mf&ZPyJGCj%AdqCEJ5=!j&FN^+46@0cT7N``|{o56Aw_*GA5RNo6QB>PWnll6%h',
+    'Pv~^<}5^E{UsHATH{gHId=;;`BKjAqPNpEDrth2qztOp$332^N<~nNVe{{Fgg^^QK9YT+@F`9*E0',
+    'oq^!5_PM3yM;YQ;?8Od%S!<`~K+;7co<01RFit0LICAHTo2Rrm9L@ze7@D3OeC`1p0CHMktc;^Mv',
+    'PQN<a}m&dB1Y&y-n?-he&e=Cv7e6(*mNm|;M4!-B&YVZ_9msP@FIK+|~995b9}BKkIfKq=;5iE>w',
+    '{HJ)3MqFAw|fE+VL`x&Jep<t5KH3o88<TLtc`?gvWC4YT{xD_#+%)Y%J<6S0F8_{e?kYUE(zSxoh',
+    'o#)VTYZ^<mi(eF{i8lo7IcPKlEtiRr_0dZT*mo;M0>Fs-55w2^M)Rz1x^*w2LcH~Q7<i!d2t?=_4',
+    'UZJCIb%Oy!iiJ+w3ylN34U-gjG@5qW>108n9A(VW`SZG8p)NQpq)N-5V|0xhl0oqvn|dODOqh2vV',
+    '!+dRt^)9iq*pX6GJ`f!l~43!sB3gg4=sJL`nhT4h;Vt7yu#UD>h3f2a@oaP&bWd_SXg41vT>>X9(',
+    'xV6T`CMVqs**;!=8Vzf-3v+aQia_gMdDxrv6o5W#z^eB4Aj(m$lBGpXW4UaUFH51S7oZ^HX94};y',
+    '|)fs;4G8HjX#l>l;3N+oJ)}smrPiG2DhPZL_*QmM=gQ0=UU2x16lLol?L&BKlVRKa}%*U*<ws8U1',
+    'h{=*Ar;SD-og@zkyygKJ@fSNZ7|ieT>EE1>w19t{;%+-ldTcmH3Tg*v>z5kJD3i}Vn`w4>l!)2uM',
+    '|im}l%|TEOI%3y>u+{)yZp2GdO+~DA|A<*eax{~*3aK~iCNZ5{xkqQMoj1Uy73{xz?OeZfU37r0)',
+    'WpJOjs-C6&SNeN$3$APtg5s>!$AznBdKOEm<cW<ov9%P#b2LL<!Q6`!ldJb-!>7AO*sQWBGzQ!M#',
+    'YBVBIf|K~e%e<9@RKukLrV{|RVmmvPOOY%trS(3NHxh`57j;$15!t(sZ^a%$8Nt-MTB6AE>%dFfQ',
+    'GxI1}ayN6<;e);Lz?$OX$;pA2P`ltb<6x^hAfrN<TSZTl<pLTx!oK7RZ?seoxI%Pk_hm&_IB*kLh',
+    '9&h5fkHP7aW6bmQjbY}vo)!PU&*%Nrb@9Cl9;9+DHE336?ca|O|Mg+f$z3oszZ;6F?AToMk><3#e',
+    'qsYYEzA$A09hpiA#J}uOhI9uupAYA+L1-BELOo}LvShr0N6<}H3CwQf}6cI+#0NMsG2Ylc}5Ln?M',
+    '(qJ`vOtQ6vQ(?bg%oz_|))GH*Q@KC}3k~AScIJi28z$oH<+{w008(oSZ_(@$E*%O(2$~nL4BpEp}',
+    'nn8Zb6~0R=FX{Dbe|S@9Nhs98?9wS6|{Rk@l<Da>~8BuB(PdM*u|2?cBuJiR^E*9CbexFIpWIJoc',
+    'HzDciQS9apL11;*N0hyTCr$%FWei8X+zcXrS+Mz<@xcE@LQ6d4iH{%}`)O5vXj!n;a4T5KdXfO57',
+    'hFTNzbd&~8R+&CX2MzQET+MEr0;D1duddV<T;5zdu2=G}B@v`7A|8lgaKcY-mKoTQp+Fv<Ad7}8x',
+    'HUzoyf{4Pd|-FLR$~x)&TBB(Pa&wy<q!W#H1%8o9@6KV8SQ&4%)67LswiwCK3_7qErY<4(9V-g`R',
+    'I*=Xuo1>Ta^T2>2ig__$}zkpdg@Z?p{q2XdUX-usGV&x>NoZ{XzL_5Q4OQ8(h-p0H)db@fC5swSO',
+    'qcA{<1xx^X_R%`iBiJ*y#TT1CEzX`5bU0Hu$z1TG}hYjl|{T&W7uy#bQh6R>IF2Y4_>H!e4Mt9|H',
+    'cwfajV1kcnGDasB{Km>FSvdhOIQYX&y7pl^6{Q2b0_QExWBzKEPK!+T&>}k|-yoKF4q1FZorvuh!',
+    'A%E2;;+8pL;?zRDeVDBv;^?Aa@P&$?MsU-PHVWB&G)8VeMP*`M_%ri4+UHTI9?^qf+ZQ#{3dr}rm',
+    '`C?3`^2ZLO=*B9j?4@_Fb&<6f%;{F;How*8ZyCrZnX^#KkO{1QLg-)ZRN$ko&cn1A?ZCWT!Ez9wm',
+    '&3a*aB@D28nQ!Ez5&XRGvdVs9|A(Q;eoRe@e3Xw`t#c=EbFmKtkNvpm0(gjbKo22v{R37wMD5zF3',
+    '&W9<)Un4xlBb?x6BsA@d}i>kWSQDX~2>E+GevEy$puF2IGma`@|%Yc%XYMZxBVLbU!JG>*_wHS2v',
+    '(4Df;xf)5YP8)-=bJVK-<vm=K$$bhinXoEx3T^j>gmXvn!v4}or?Ob~pQ7PEpQA+K3Qs7<MkZt{h',
+    '0PJ%GDeXyv+5aVVc-o15bb|PR;040ONV)p#nVggNALi8=IDq2_zESd{%GL1`tk7z05v=pR_}w0uC',
+    '=KC*Pom}=Q!xY0+<_!JhNLx|sLPBK!5zjJ#I~VV=5SK?B_SZiBxF$9763-`qE$)HFqMY'
     )
-    dp_cls_name = None
-    if dp_cls_anchor:
-        hdr_slice = combined_src[max(0, dp_cls_anchor.start() - 600):dp_cls_anchor.start()]
-        m_dp_cls = list(re.finditer(r'(?:([A-Za-z0-9_$]+)\s*=\s*class\b|\bclass\s+([A-Za-z0-9_$]+))', hdr_slice))
-        if m_dp_cls:
-            last_m = m_dp_cls[-1]
-            dp_cls_name = last_m.group(1) or last_m.group(2)
-
-    game_obj = None
-    m = re.search(r'window\.([A-Za-z0-9_$]+)\s*=\s*\1[;,]', combined_src)
-    if m and m.group(1) not in INVALID:
-        game_obj = m.group(1)
-
-    if not game_obj:
-        m = re.search(
-            r'setCustomLoop\((?:!0|true)\)[;,]\s*(?:(?:var|let|const)\s+)?([A-Za-z0-9_$]+)\s*=\s*new\s+[A-Za-z0-9_$]+',
-            combined_src,
-        )
-        if m and m.group(1) not in INVALID:
-            game_obj = m.group(1)
-
-    if not game_obj and dp_cls_name:
-        m = re.search(
-            rf'(?:(?:var|let|const)\s+|[;,]\s*)([A-Za-z0-9_$]+)\s*=\s*new\s+{re.escape(dp_cls_name)}\b',
-            combined_src,
-        )
-        if m and m.group(1) not in INVALID:
-            game_obj = m.group(1)
-
-    if not game_obj:
-        prop_matches = re.findall(
-            r'(?<![A-Za-z0-9_$])([A-Za-z0-9_$]+)\.(?:colors|SDK|audio|minimap|spookyNight|IDAllocator|textureBuilder|network|player|camera|loop|settings|map)\b',
-            combined_src,
-        )
-        counts = Counter(ident for ident in prop_matches if ident not in INVALID)
-        if counts:
-            game_obj = counts.most_common(1)[0][0]
-
-    m_ds = re.search(
-        r'(?:([A-Za-z0-9_$]+)\s*=\s*class\b|\bclass\s+([A-Za-z0-9_$]+))\{[^{}]{0,160}constructor\(\)\{[^}]{0,450}Int32Array\(',
-        combined_src,
-    )
-    entity_map_cls = (m_ds.group(1) or m_ds.group(2)) if m_ds else None
-
-    m_cam = re.search(
-        r'this\.([A-Za-z0-9_$]+)\.x=[A-Za-z0-9_$]+\*[A-Za-z0-9_$]+\+[A-Za-z0-9_$]+\*[A-Za-z0-9_$]+'
-        r'[,;]this\.\1\.y=[A-Za-z0-9_$]+\*[A-Za-z0-9_$]+\+[A-Za-z0-9_$]+\*[A-Za-z0-9_$]+[;,]'
-        r'(?:let|var|const)\s+([A-Za-z0-9_$]+)=this\.\1\.x/2/this\.zoom,([A-Za-z0-9_$]+)=this\.\1\.y/2/this\.zoom[;,]'
-        r'(?:return\s+)?this\.([A-Za-z0-9_$]+)=this\.position\.x-\2[,;]'
-        r'this\.([A-Za-z0-9_$]+)=this\.position\.x\+\2[,;]'
-        r'this\.([A-Za-z0-9_$]+)=this\.position\.y-\3[,;]'
-        r'this\.([A-Za-z0-9_$]+)=this\.position\.y\+\3',
-        combined_src,
-    )
-    if m_cam:
-        cam_fields = {
-            "sizeVec": m_cam.group(1),
-            "left":    m_cam.group(4),
-            "right":   m_cam.group(5),
-            "top":     m_cam.group(6),
-            "bottom":  m_cam.group(7),
-        }
-    else:
-        m_cam2 = re.search(
-            r'(?:let|var|const)\s+([A-Za-z0-9_$]+)=this\.([A-Za-z0-9_$]+)\.x/2/this\.zoom,'
-            r'([A-Za-z0-9_$]+)=this\.\2\.y/2/this\.zoom[;,]'
-            r'.{0,60}?this\.([A-Za-z0-9_$]+)=this\.position\.x-\1[,;]'
-            r'this\.([A-Za-z0-9_$]+)=this\.position\.x\+\1[,;]'
-            r'this\.([A-Za-z0-9_$]+)=this\.position\.y-\3[,;]'
-            r'this\.([A-Za-z0-9_$]+)=this\.position\.y\+\3',
-            combined_src,
-        )
-        if m_cam2:
-            cam_fields = {
-                "sizeVec": m_cam2.group(2),
-                "left":    m_cam2.group(4),
-                "right":   m_cam2.group(5),
-                "top":     m_cam2.group(6),
-                "bottom":  m_cam2.group(7),
-            }
-        else:
-            m_cam_sv = re.search(r'this\.([A-Za-z0-9_$]+)\.x/2/this\.zoom', combined_src)
-            m_cam_bd = re.search(
-                r'this\.([A-Za-z0-9_$]+)=(?:-1/0|-Infinity)[,;]'
-                r'this\.([A-Za-z0-9_$]+)=(?:-1/0|-Infinity)[,;]'
-                r'this\.([A-Za-z0-9_$]+)=(?:1/0|Infinity)[,;]'
-                r'this\.([A-Za-z0-9_$]+)=(?:1/0|Infinity)',
-                combined_src,
-            )
-            cam_fields = {
-                "sizeVec": m_cam_sv.group(1) if m_cam_sv else None,
-                "left":    m_cam_bd.group(1) if m_cam_bd else None,
-                "top":     m_cam_bd.group(2) if m_cam_bd else None,
-                "right":   m_cam_bd.group(3) if m_cam_bd else None,
-                "bottom":  m_cam_bd.group(4) if m_cam_bd else None,
-            }
-
-    if dp_cls_anchor:
-        ctor_idx = combined_src.rfind("constructor(", max(0, dp_cls_anchor.start() - 512), dp_cls_anchor.start())
-        brace_idx = combined_src.find("{", ctor_idx) if ctor_idx != -1 else -1
-        dp_src = _extract_braced_block(combined_src, brace_idx) or combined_src[dp_cls_anchor.start():dp_cls_anchor.start() + 1800]
-    else:
-        dp_src = combined_src
-
-    m_cls = re.search(
-        r'this\.([A-Za-z0-9_$]+)=\{global:[A-Za-z0-9_$]+,animals:[A-Za-z0-9_$]+,foods:[A-Za-z0-9_$]+,abilities:[A-Za-z0-9_$]+\}',
-        dp_src,
-    )
-    m_net = re.search(
-        r'this\.([A-Za-z0-9_$]+)=new\s+[A-Za-z0-9_$]+\(this\.([A-Za-z0-9_$]+)\.networking\.protocol',
-        dp_src,
-    )
-    m_set_audio = re.search(r'new\s+[A-Za-z0-9_$]+\(this\.([A-Za-z0-9_$]+)\.audio\.volume\)', dp_src)
-    m_cam_dp = re.search(
-        r'this\.([A-Za-z0-9_$]+)=new\s+[A-Za-z0-9_$]+\(this\.([A-Za-z0-9_$]+)\.canvas,this\.[A-Za-z0-9_$]+\.interpolation\)',
-        dp_src,
-    )
-    m_map_dp = re.search(
-        r'this\.([A-Za-z0-9_$]+)=new\s+[A-Za-z0-9_$]+\(this\.([A-Za-z0-9_$]+)\.world,this\.colors\)',
-        dp_src,
-    )
-    m_loop_hud = re.search(r'this\.([A-Za-z0-9_$]+)=new\s+([A-Za-z0-9_$]+)\(this\.([A-Za-z0-9_$]+)\.HUD\)', dp_src)
-    if not m_loop_hud:
-        m_loop_hud = re.search(r'new\s+[A-Za-z0-9_$]+\(this\.([A-Za-z0-9_$]+)\.HUD\)', dp_src)
-        gp_minimap = None
-        mm_cls_name = None
-    else:
-        gp_minimap = m_loop_hud.group(1)
-        mm_cls_name = m_loop_hud.group(2)
-
-    gp_classes  = m_cls.group(1) if m_cls else None
-    gp_settings = (m_net.group(2) if m_net else None) or (m_set_audio.group(1) if m_set_audio else None)
-    gp_network  = m_net.group(1) if m_net else None
-    gp_loop     = (m_cam_dp.group(2) if m_cam_dp else None) or (m_map_dp.group(2) if m_map_dp else None) or (m_loop_hud.group(3) if m_loop_hud and m_loop_hud.lastindex >= 3 else (m_loop_hud.group(1) if m_loop_hud else None))
-    gp_camera   = m_cam_dp.group(1) if m_cam_dp else None
-    gp_map      = m_map_dp.group(1) if m_map_dp else None
-
-    game_props = {
-        "classes":  gp_classes,
-        "settings": gp_settings,
-        "network":  gp_network,
-        "loop":     gp_loop,
-        "camera":   gp_camera,
-        "map":      gp_map,
-        "minimap":  gp_minimap,
-    }
-
-    m_player = re.search(
-        r'[A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\)\{if\(\1\.type!==[`\'"]animal[`\'"]\|\|!\1\.animalConfig\?\.animalResource\)return this[;,]this\.([A-Za-z0-9_$]+)=\1[,;]',
-        combined_src,
-    )
-    game_props["player"] = m_player.group(2) if m_player else None
-
-    m_cfg_dp = re.search(
-        r'this\.colors=[A-Za-z0-9_$]+[,;]this\.([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+[,;]this\.SDK=',
-        dp_src,
-    )
-    if not m_cfg_dp:
-        cfg_matches = re.findall(r'\.([A-Za-z0-9_$]+)\.(?:s3PublicUrl|axisURL)\b', combined_src)
-        game_props["config"] = Counter(cfg_matches).most_common(1)[0][0] if cfg_matches else None
-    else:
-        game_props["config"] = m_cfg_dp.group(1)
-
-    m_pid = re.search(
-        r'resourceBar\[this\.animalConfig\.animalResource\.type\],this\.id===[A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)&&[A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)\(this\)',
-        combined_src,
-    )
-    game_props["playerId"] = m_pid.group(1) if m_pid else None
-    game_props["setPlayer"] = m_pid.group(2) if m_pid else None
-
-    m_res_prop = re.search(
-        r'this\.([A-Za-z0-9_$]+)=\{xp:0,oxygen:100,rank:0,resource:\{value:100',
-        dp_src or combined_src,
-    ) or re.search(
-        r'\.on\(20,function\([A-Za-z0-9_$]+\)\{[A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)\.resource\.value=',
-        combined_src,
-    )
-    game_props["resProp"] = m_res_prop.group(1) if m_res_prop else None
-    m_loop_raf = re.search(
-        r'this\.loop\s*=\s*requestAnimationFrame\(this\.([A-Za-z0-9_$]+)\)',
-        combined_src,
-    ) or re.search(
-        r'requestAnimationFrame\(this\.([A-Za-z0-9_$]+)\)',
-        combined_src,
-    )
-    game_props["loopRafCb"] = m_loop_raf.group(1) if m_loop_raf else None
-
-    m_chat = re.search(
-        r'hud:chat\.loginRequired.{0,600}?\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):[A-Za-z0-9_$]+\}\)',
-        combined_src,
-    ) or re.search(
-        r'play\([`\'"]click[`\'"]\)[;,]\s*(?:let|var|const)\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\?\.trim\(\)[;,][^;]{0,120}?\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):[A-Za-z0-9_$]+\}\)',
-        combined_src,
-    )
-    chat_syms = (
-        {"sendFn": m_chat.group(1), "pkt": int(m_chat.group(2)), "key": m_chat.group(3)}
-        if m_chat
-        else {"sendFn": None, "pkt": None, "key": None}
-    )
-
-    m_res_dot = re.search(
-        r'this\.container\.addChild\(this\.body,this\.name,this\.arenaWins,this\.([A-Za-z0-9_$]+),this\.HUD\)',
-        combined_src,
-    ) or re.search(
-        r'this\.([A-Za-z0-9_$]+)\.tint=[A-Za-z0-9_$]+\.colors\.ui\.resourceBar\[',
-        combined_src,
-    )
-    m_badge = re.search(
-        r'this\.([A-Za-z0-9_$]+)!==null\)\{(?:let|var|const)\s+[A-Za-z0-9_$]+=this\.name\.width/2\+4',
-        combined_src,
-    ) or re.search(
-        r'this\.([A-Za-z0-9_$]+)\.position\.set\(this\.name\.position\.x-[A-Za-z0-9_$]+\*Math\.cos',
-        combined_src,
-    )
-    m_anim_upd = re.search(
-        r'([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\)\{if\(!this\.skinAnimator\)return;[^}]{0,220}?this\.skinAnimator\.update\(',
-        combined_src,
-    )
-    m_hole_vis = re.search(
-        r'if\(this\.hole&&\(this\.([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.readBoolean\(\)\)',
-        combined_src,
-    ) or re.search(
-        r'this\.hole&&!this\.([A-Za-z0-9_$]+)\)\([A-Za-z0-9_$]+=this\.hole\)',
-        combined_src,
-    )
-
-    m_wb = re.search(
-        r'(?:([A-Za-z0-9_$]+)=class(?:\s+[A-Za-z0-9_$]+)?|class\s+([A-Za-z0-9_$]+))\s+extends\s+([A-Za-z0-9_$]+)\{[^}]{0,120}?skinAnimator;',
-        combined_src,
-    )
-    wb_cls = (m_wb.group(1) or m_wb.group(2)) if m_wb else None
-    iv_cls = m_wb.group(3) if m_wb else None
-
-    wb_body = ""
-    iv_body = ""
-    base_fields_set: set[str] = set()
-    if m_wb:
-        wb_brace = combined_src.find("{", m_wb.start())
-        wb_body = _extract_braced_block(combined_src, wb_brace)
-        if iv_cls:
-            m_iv = re.search(
-                rf'(?:{re.escape(iv_cls)}=class(?:\s+[A-Za-z0-9_$]+)?|class\s+{re.escape(iv_cls)})\s+extends\s+[A-Za-z0-9_$]+\{{',
-                combined_src,
-            )
-            if m_iv:
-                iv_body = _extract_braced_block(combined_src, m_iv.end() - 1)
-        _js_kw = {
-            "return", "let", "const", "var", "if", "else", "for", "while", "async",
-            "static", "get", "set", "super", "this", "true", "false", "null", "void",
-            "break", "continue", "switch", "case", "default", "throw", "try", "catch",
-        }
-        for _body in (iv_body, wb_body):
-            if not _body:
-                continue
-            base_fields_set.update(re.findall(r'this\.([A-Za-z0-9_$]+)\s*=', _body))
-            base_fields_set.update(re.findall(r'(?<=[;{}])([A-Za-z0-9_$]+)\s*(?:=|;)', _body))
-        base_fields_set -= _js_kw
-
-    m_op_get = re.search(
-        r'get\s+([A-Za-z0-9_$]+)\(\)\{let\s+[A-Za-z0-9_$]+=super\.\1[;,][^}]*?this\.hole[^}]*?(?:fennec_fox|\.3\s*:)',
-        wb_body or combined_src,
-    )
-    m_dive_get = re.search(
-        r'get\s+([A-Za-z0-9_$]+)\(\)\{let\s+[A-Za-z0-9_$]+=1[;,]\s*return\s+this\.effects\.diving&&[^}]*?\.15\s*:[^}]*?\}',
-        wb_body or combined_src,
-    )
-    m_ren_tick = re.search(
-        r'get\s+renderable\(\)\{return\(this\.([A-Za-z0-9_$]+)===([A-Za-z0-9_$]+)\.\1\b',
-        iv_body or combined_src,
-    )
-
-    m_spd = re.search(
-        r'this\.([A-Za-z0-9_$]+)=this\.position\.distance\([A-Za-z0-9_$]+\)/[A-Za-z0-9_$]+[,;]',
-        combined_src,
-    )
-    m_bst = re.search(
-        r'this\.([A-Za-z0-9_$]+)=this\.status\.boosting\b',
-        combined_src,
-    )
-    m_lowres = re.search(
-        r'let\s+([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+;if\(!\1\|\|!\1\.spawned\)return\s+null;if\(!\1\.([A-Za-z0-9_$]+)\)',
-        combined_src,
-    ) or re.search(
-        r'this\.([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+,this\.shivering=',
-        combined_src,
-    )
-    m_hq = re.search(
-        r'this\.health\.y=-\(this\.size\.y\+this\.([A-Za-z0-9_$]+)\)/2-4',
-        combined_src,
-    )
-    m_rr = re.search(
-        r'this\.health\.wrapper\.clear\(\),this\.health\.wrapper\.([A-Za-z0-9_$]+)\(0,0,this\.health\.size\.x,this\.health\.size\.y,',
-        combined_src,
-    )
-    m_p1b = re.search(
-        r'this\.player1\?\.name\.text.{0,100}?Bites:\s*\$\{this\.([A-Za-z0-9_$]+)\}',
-        combined_src,
-    )
-    m_p2b = re.search(
-        r'this\.player2\?\.name\.text.{0,100}?Bites:\s*\$\{this\.([A-Za-z0-9_$]+)\}',
-        combined_src,
-    )
-    m_inview = None
-    if cam_fields.get("left") and cam_fields.get("right"):
-        m_inview = re.search(
-            rf'([A-Za-z0-9_$]+)\(\)\{{[^}}]{{0,300}}?this\.position\.x[^}}]{{0,120}}?\.{re.escape(cam_fields["left"])}[^}}]{{0,120}}?\.{re.escape(cam_fields["right"])}',
-            iv_body or wb_body or combined_src,
-        )
-    hide_base_prop = None
-    _hb_skip = {
-        "flying", "usingAbility1", "sprites", "hole", "spawned", "destroyed", "visible",
-        "base", "diving", "parked", "shivering", "skin", "body", "container", "effects", "skinAnimator",
-    }
-    _hb_src = wb_body or combined_src
-    for m_hb in re.finditer(r'this\.flying\b[^;{}]{0,120}?this\.usingAbility1\b[^;{}]{0,80}|this\.usingAbility1\b[^;{}]{0,120}?this\.flying\b[^;{}]{0,80}', _hb_src):
-        for cand in re.findall(r'this\.([A-Za-z0-9_$]+)', m_hb.group(0)):
-            if cand not in _hb_skip:
-                hide_base_prop = cand
-                break
-        if hide_base_prop:
-            break
-    m_fx_vis = re.search(
-        r'attach\([^)]*\)\{[^}]*\}(?:(?!\bclass\b).){0,800}?detach\([^)]*\)\{[^}]*\}(?:(?!\bclass\b).){0,800}?render\([^)]*\)\{[^}]{0,120}?!this\.([A-Za-z0-9_$]+)\(\)',
-        combined_src,
-    )
-    gfx_arr = None
-    _gfx_src = iv_body or wb_body or ""
-    if _gfx_src:
-        for cand in re.findall(r'this\.([A-Za-z0-9_$]+)=\[\]', _gfx_src) + re.findall(r'(?<=[;{}])([A-Za-z0-9_$]+)=\[\]', _gfx_src):
-            if cand in ("children", "layers"):
-                continue
-            if re.search(rf'this\.{re.escape(cand)}\.push\(', _gfx_src):
-                gfx_arr = cand
-                break
-
-    m_set_owner_pos = re.search(
-        r'([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)\{[^}]{0,120}?this\.previous\.position\.set\(\2\),this\.position\.set\(\2\),this\.container\.position\.set\(\2\.x,\2\.y\)',
-        iv_body or combined_src,
-    )
-
-    entity_syms = {
-        "resDot":            m_res_dot.group(1)  if m_res_dot  else None,
-        "badge":             m_badge.group(1)    if m_badge    else None,
-        "animUpdate":        m_anim_upd.group(1) if m_anim_upd else None,
-        "holeVis":           m_hole_vis.group(1) if m_hole_vis else None,
-        "opacityGetter":     m_op_get.group(1)   if m_op_get   else None,
-        "divingAlphaGetter": m_dive_get.group(1) if m_dive_get else None,
-        "entTick":           m_ren_tick.group(1) if m_ren_tick else None,
-        "netCls":            m_ren_tick.group(2) if m_ren_tick else None,
-        "speedProp":         m_spd.group(1)      if m_spd      else None,
-        "boostingProp":      m_bst.group(1)      if m_bst      else None,
-        "lowResProp":        m_lowres.group(m_lowres.lastindex) if m_lowres else None,
-        "hpHeightProp":      m_hq.group(1)       if m_hq       else None,
-        "roundRectFn":       m_rr.group(1)       if m_rr       else None,
-        "p1BitesProp":       m_p1b.group(1)      if m_p1b      else None,
-        "p2BitesProp":       m_p2b.group(1)      if m_p2b      else None,
-        "inViewFn":          m_inview.group(1)   if m_inview   else None,
-        "hideBaseProp":      hide_base_prop,
-        "fxVisFn":           m_fx_vis.group(1)   if m_fx_vis   else None,
-        "gfxArr":            gfx_arr,
-        "setOwnerPosFn":     m_set_owner_pos.group(1) if m_set_owner_pos else None,
-        "baseFields":        sorted(base_fields_set),
-    }
-
-    m_lv_sp = re.search(
-        r'get\s+([A-Za-z0-9_$]+)\(\)\{if\(this\.#[A-Za-z0-9_$]+\)return`\$\{[^}]+\.s3PublicUrl\}/items/\$\{this\.#[A-Za-z0-9_$]+\}/`[;,]\s*(?:let|var|const)\s+[A-Za-z0-9_$]+=([A-Za-z0-9_$]+)\[this\.species\]',
-        combined_src,
-    )
-    m_sp_fallback = None if m_lv_sp else re.search(
-        r'([A-Za-z0-9_$]+)=function\([A-Za-z0-9_$]+\)\{return\s+[A-Za-z0-9_$]+\[[A-Za-z0-9_$]+\.mouse=0\]=[`\'"]mouse[`\'"]',
-        combined_src,
-    )
-    m_tex_load = re.search(
-        r'async\s+setSkinAnimation\([^)]*\)\{[^}]{0,260}?=>([A-Za-z0-9_$]+)\(this\.',
-        combined_src,
-    ) or re.search(
-        r'async\s+function\s+([A-Za-z0-9_$]+)\([^)]*\)\{[^}]{0,180}?placeholder\.webp',
-        combined_src,
-    )
-    m_hud_state = re.search(
-        r'([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\(\{mirror:(?:!1|false),pressingDash:(?:!1|false)',
-        combined_src,
-    )
-    m_fb_path = re.search(
-        r'async\s+([A-Za-z0-9_$]+)\(\)\{if\(!this\.skin\)return\s+this\.[A-Za-z0-9_$]+\+[`\'"]/[`\'"]',
-        combined_src,
-    )
-
-    m_skin_unload = re.search(
-        r'static\s+([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\)\{[^}]{0,240}?/items/\$\{',
-        combined_src,
-    )
-
-    skin_syms = {
-        "wbCls":        wb_cls,
-        "skinPath":     m_lv_sp.group(1) if m_lv_sp else None,
-        "speciesEnum":  m_lv_sp.group(2) if m_lv_sp else (m_sp_fallback.group(1) if m_sp_fallback else None),
-        "texLoad":      m_tex_load.group(1) if m_tex_load else None,
-        "hudState":     m_hud_state.group(1) if m_hud_state else None,
-        "fbPathFn":     m_fb_path.group(1) if m_fb_path else None,
-        "skinUnloadFn": m_skin_unload.group(1) if m_skin_unload else None,
-    }
-
-    m_inp_dp = re.search(
-        r'this\.([A-Za-z0-9_$]+)=new\s+[A-Za-z0-9_$]+\(this\.SDK\.isMobile\)',
-        dp_src,
-    ) or re.search(r'\.([A-Za-z0-9_$]+)\.pointerPosition\b', combined_src)
-    m_lock = re.search(
-        r'this\.[A-Za-z0-9_$]+\([`\'"]lockMoves[`\'"],[A-Za-z0-9_$]+\)&&\(([A-Za-z0-9_$]+)\.([A-Za-z0-9_$]+)\|\|![A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\?\.arena\)\)\{\1\.\2=!\1\.\2[;,][^}]{0,160}?\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):\1\.\2\}\)',
-        combined_src,
-    )
-    m_lock_msg = None if m_lock else re.search(
-        r'hud:ui\.movementLocked.{0,120}?\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):[A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)\}\)',
-        combined_src,
-    )
-    m_cp_loop = re.search(
-        r'setInterval\(\(\)=>\{(?:let|var|const)\s+[A-Za-z0-9_$]+=performance\.now\(\)[;,]\s*![A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)&&[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+&&[A-Za-z0-9_$]+>=this\.([A-Za-z0-9_$]+)-1&&this\.([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\)\},\d+\)',
-        combined_src,
-    )
-    m_cp_oy = re.search(
-        r'([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+)\)\{[A-Za-z0-9_$]+\.SDK\.isMobile\?this\.mobile\?\.\1\(\):this\.pointer\?\.\1\(\)[;,]\s*(?:let|var|const)\s+[A-Za-z0-9_$]+=(?:1e3|1000)/this\.([A-Za-z0-9_$]+)\(\)[;,]\s*this\.([A-Za-z0-9_$]+)=Math\.max\(this\.\4,\2-[A-Za-z0-9_$]+\)\+[A-Za-z0-9_$]+\}',
-        combined_src,
-    )
-    m_sp_oy = re.search(
-        r'\.([A-Za-z0-9_$]+)\(this\.([A-Za-z0-9_$]+)\),([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.toPrecision\([A-Za-z0-9_$]+\.x,[^)]+,16\),([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.toPrecision\([A-Za-z0-9_$]+\.y,[^)]+,16\)[;,]\(\3!==this\.([A-Za-z0-9_$]+)\|\|\4!==this\.([A-Za-z0-9_$]+)\)&&\(this\.\5=\3,this\.\6=\4,[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\((\d+),\{([A-Za-z0-9_$]+):\3,([A-Za-z0-9_$]+):\4\}\)\)',
-        combined_src,
-    )
-    m_op_oy = None if m_sp_oy else re.search(
-        r'addDirection\(this\.[A-Za-z0-9_$]+,this\.[A-Za-z0-9_$]+\*\d+\)[;,]\s*(?:let|var|const)\s+([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.toPrecision\([^)]+\),([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\.toPrecision\([^)]+\)[;,]\(\1!==this\.([A-Za-z0-9_$]+)\|\|\2!==this\.([A-Za-z0-9_$]+)\)&&\([^)]+\((\d+),\{([A-Za-z0-9_$]+):\1,([A-Za-z0-9_$]+):\2\}\)\)',
-        combined_src,
-    )
-    m_cam_l2w = None if m_sp_oy else re.search(
-        r'([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+\)\{(?:let|var|const)\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\s+instanceof\s+[A-Za-z0-9_$]+\?[A-Za-z0-9_$]+:new\s+[A-Za-z0-9_$]+\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+\)[;,]\s*return\s+new\s+[A-Za-z0-9_$]+\(\([A-Za-z0-9_$]+\.x-this\.canvas\.width/2\)/this\.zoom',
-        combined_src,
-    )
-
-    movlock_syms = {
-        "input":         m_inp_dp.group(1) if m_inp_dp else None,
-        "movLock":       (m_lock.group(2) if m_lock else None) or (m_lock_msg.group(4) if m_lock_msg else None) or (m_cp_loop.group(1) if m_cp_loop else None),
-        "sendPtr":       (m_cp_loop.group(3) if m_cp_loop else None) or (m_cp_oy.group(1) if m_cp_oy else None),
-        "rateFn":        m_cp_oy.group(3) if m_cp_oy else None,
-        "ptrNextAt":     (m_cp_loop.group(2) if m_cp_loop else None) or (m_cp_oy.group(4) if m_cp_oy else None),
-        "ptrPos":        m_sp_oy.group(2) if m_sp_oy else None,
-        "screenToWorld": (m_sp_oy.group(1) if m_sp_oy else None) or (m_cam_l2w.group(1) if m_cam_l2w else None),
-        "ptrPrevX":      (m_sp_oy.group(5) if m_sp_oy else None) or (m_op_oy.group(3) if m_op_oy else None),
-        "ptrPrevY":      (m_sp_oy.group(6) if m_sp_oy else None) or (m_op_oy.group(4) if m_op_oy else None),
-        "lockPkt":       int(m_lock.group(4)) if m_lock else (int(m_lock_msg.group(2)) if m_lock_msg else None),
-        "lockKey":       (m_lock.group(5) if m_lock else None) or (m_lock_msg.group(3) if m_lock_msg else None),
-        "ptrPkt":        int(m_sp_oy.group(7)) if m_sp_oy else (int(m_op_oy.group(5)) if m_op_oy else None),
-        "ptrXKey":       (m_sp_oy.group(8) if m_sp_oy else None) or (m_op_oy.group(6) if m_op_oy else None),
-        "ptrYKey":       (m_sp_oy.group(9) if m_sp_oy else None) or (m_op_oy.group(7) if m_op_oy else None),
-    }
-
-    m_mm_tex = re.search(r'this\.([A-Za-z0-9_$]+)=await\s+[A-Za-z0-9_$]+\([`\'"]circle_32[`\'"]\)', combined_src)
-    m_mm_w2m = re.search(r'([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\)\{(?:let|var|const)\s+[A-Za-z0-9_$]+=this\.sprite\.width/[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.shape\.width[;,]return\s+new\s+[A-Za-z0-9_$]+\(', combined_src)
-    minimap_syms = {
-        "prop": gp_minimap,
-        "worldToMinimap": m_mm_w2m.group(1) if m_mm_w2m else None,
-        "tex": m_mm_tex.group(1) if m_mm_tex else None,
-    }
-
-    m_pc = re.search(r'([A-Za-z0-9_$]+)=class\s+[A-Za-z0-9_$]+\{[^}]*?static\s+fromPrecision\(', combined_src) or re.search(r'\bclass\s+([A-Za-z0-9_$]+)\{[^}]*?static\s+fromPrecision\(', combined_src)
-    m_ic = re.search(r'function\s+([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+,[A-Za-z0-9_$]+\)\{for\(;[A-Za-z0-9_$]+\.offset<[A-Za-z0-9_$]+\.byteLength;\)\{', combined_src)
-    m_uc = re.search(r'([A-Za-z0-9_$]+)=class\s+[A-Za-z0-9_$]+\{[^}]*?static\s+on\([^)]*\)\{[^}]*?=([A-Za-z0-9_$]+)\[[A-Za-z0-9_$]+\][^}]*?static\s+decode\([^)]*\)\{([A-Za-z0-9_$]+)\(', combined_src)
-    m_bd = re.search(r'([A-Za-z0-9_$]+)=class\s+[A-Za-z0-9_$]+\{[^}]*?static\s+on\([^)]*\)\{[^}]*?=([A-Za-z0-9_$]+)\[[A-Za-z0-9_$]+\][^}]*?static\s+handle\([^)]*\)\{[^}]*?new\s+[A-Za-z0-9_$]+\(', combined_src)
-    m_nk = re.search(r'([A-Za-z0-9_$]+)=class\s+[A-Za-z0-9_$]+\s+extends\s+[A-Za-z0-9_$]+\{[^}]{0,250}this\.readyState=[`\'"]closed[`\'"]', combined_src)
-    m_ya = re.search(r'static\s+([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+\)\{[^}]*?if\(([A-Za-z0-9_$]+)\[[A-Za-z0-9_$]+\]\)return\s+\2\[[A-Za-z0-9_$]+\]\.encode\(', combined_src)
-    m_mo = re.search(r'async\s+[A-Za-z0-9_$]+\([^)]*\)\{(?:(?!async\s+[A-Za-z0-9_$]+\().){0,320}?new\s+([A-Za-z0-9_$]+)\([^,]+,\s*([A-Za-z0-9_$]+)\([^)]*\)\)(?:(?!async\s+[A-Za-z0-9_$]+\().){0,260}?WebSocket upgrade timed out', combined_src)
-    m_v4u = re.search(r'\b([A-Za-z0-9_$]+)\(e\.wsUrl\)', combined_src)
-    m_kd = re.search(r'([A-Za-z0-9_$]+)\(\{sitekey:', combined_src)
-    m_ub = re.search(r'new\s+URL\([A-Za-z0-9_$]+\?([A-Za-z0-9_$]+)\(', combined_src)
-    m_pf = re.search(r'\.searchParams\.set\([`\'"]pf[`\'"],([A-Za-z0-9_$]+)\(\)\)', combined_src)
-    m_vid = re.search(r'([A-Za-z0-9_$]+)\(\);return\s+[A-Za-z0-9_$]+&&[A-Za-z0-9_$]+\.searchParams\.set\([`\'"]vid[`\'"]', combined_src)
-    m_lb_v4 = re.search(r'await\s+([A-Za-z0-9_$]+)\(\),', combined_src)
-    m_ky = re.search(r':await\s+([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+,[A-Za-z0-9_$]+\)', combined_src)
-    m_pu = re.search(r'([A-Za-z0-9_$]+)\[[A-Za-z0-9_$]+\.readUint8\(\)\][^}]*?case[`\'"]food[`\'"]:[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.create\([A-Za-z0-9_$]+,([A-Za-z0-9_$]+)\[[^}]*?case[`\'"]ability[`\'"]:[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.create\([A-Za-z0-9_$]+,([A-Za-z0-9_$]+)\[', combined_src)
-    m_wq = re.search(r'fromPrecision\([A-Za-z0-9_$]+\.readUint16\(\),this\.constructor\.([A-Za-z0-9_$]+),16\)', wb_body or combined_src)
-    m_cam_sync = re.search(r'fromPrecision\([A-Za-z0-9_$]+\.([A-Za-z0-9_$]+),[^)]+\.bounds\.max\.x,16\)[^}]*?fromPrecision\([A-Za-z0-9_$]+\.([A-Za-z0-9_$]+),[^)]+\.bounds\.max\.y,16\).{0,260}?fromPrecision\([A-Za-z0-9_$]+\.([A-Za-z0-9_$]+),15,8\)', combined_src)
-    m_p_cam = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{[^}]{0,80}?\.synchronize\([A-Za-z0-9_$]+\)\}', combined_src)
-    m_p_lb = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{.{0,80}?for\(let\s+[A-Za-z0-9_$]+=0;[A-Za-z0-9_$]+<10;[A-Za-z0-9_$]+\+\+\)\{[^}]*?readUint32\(\)', combined_src)
-    m_p_cr = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{if\([A-Za-z0-9_$]+\[[A-Za-z0-9_$]+\.readUint8\(!1\)\]===`animal`', combined_src)
-    m_p_sy = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{let\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.readBits\(14\)', combined_src)
-    m_p_ds = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{if\([A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\([A-Za-z0-9_$]+\.([A-Za-z0-9_$]+)\)\)\{[^}]{0,260}?\.eatenBy\(', combined_src)
-    m_p_ch = re.search(r'\.on\((\d+),function\(([A-Za-z0-9_$]+)\)\{[^}]*?\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):\2\.([A-Za-z0-9_$]+)\}\)', combined_src)
-    m_p_ba = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{(?:let|var|const)\s+[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.readUint32\(\)[;,]([A-Za-z0-9_$]+)\.push\(', combined_src)
-    m_p_he = re.search(r'\.on\((\d+),function\([A-Za-z0-9_$]+\)\{.{0,120}?protocolVersion', combined_src)
-    m_p_po = re.search(r'\.on\((\d+),function\(\)\{.{0,120}?\.ping=', combined_src)
-    m_p_pi = re.search(r'readyState===[`\'"]open[`\'"]&&\([^)]+?\.([A-Za-z0-9_$]+)\((\d+)\)\)', combined_src)
-    m_p_vp = re.search(r'\.([A-Za-z0-9_$]+)\((\d+),\{([A-Za-z0-9_$]+):this\.canvas\.width/[^,]+,([A-Za-z0-9_$]+):this\.canvas\.height/', combined_src)
-    m_p_sp = re.search(r'\.([A-Za-z0-9_$]+)\((\d+)\),[A-Za-z0-9_$]+\.currentScreen=[`\'"]spectating[`\'"]', combined_src)
-    m_scr = re.search(r'([A-Za-z0-9_$]+)\.currentScreen=[`\'"]spectating[`\'"]', combined_src)
-    m_p_lsp = re.search(r'\.([A-Za-z0-9_$]+)\((\d+)\),[A-Za-z0-9_$]+\.currentScreen=[`\'"]menu[`\'"]', combined_src)
-    m_xp_cls = re.search(
-        r'([A-Za-z0-9_$]+)=class(?:\s+[A-Za-z0-9_$]+)?\{static\s+[A-Za-z0-9_$]+=new\s+Set\b[^}]{0,500}#c7b753[^}]{0,120}#fdca5b',
-        combined_src,
-    )
-
-    spec_syms = {
-        "readerCls": m_pc.group(1) if m_pc else None,
-        "batchFn": m_ic.group(1) if m_ic else (m_uc.group(3) if m_uc else None),
-        "ucCls": m_uc.group(1) if m_uc else None,
-        "bdCls": m_bd.group(1) if m_bd else None,
-        "jdCls": m_p_ba.group(2) if m_p_ba else None,
-        "dec1": m_bd.group(2) if m_bd else None,
-        "dec2": m_uc.group(2) if m_uc else None,
-        "enc": m_ya.group(2) if m_ya else None,
-        "netCls": m_nk.group(1) if m_nk else None,
-        "sendStaticFn": m_ya.group(1) if m_ya else None,
-        "rawWs": m_mo.group(1) if m_mo else None,
-        "subprotoFn": m_mo.group(2) if m_mo else None,
-        "appendTicketFn": m_ub.group(1) if m_ub else None,
-        "fluxV4UrlFn": m_v4u.group(1) if m_v4u else None,
-        "fluxV4Fn": m_ky.group(1) if m_ky else None,
-        "clientVerFn": m_lb_v4.group(1) if m_lb_v4 else None,
-        "platformFn": m_pf.group(1) if m_pf else None,
-        "vidFn": m_vid.group(1) if m_vid else None,
-        "turnstileFn": m_kd.group(1) if m_kd else None,
-        "entityTypeEnum": m_pu.group(1) if m_pu else None,
-        "foodEnum": m_pu.group(2) if m_pu else None,
-        "abilEnum": m_pu.group(3) if m_pu else None,
-        "wqProp": m_wq.group(1) if m_wq else None,
-        "camPkt": int(m_p_cam.group(1)) if m_p_cam else None,
-        "camXKey": m_cam_sync.group(1) if m_cam_sync else None,
-        "camYKey": m_cam_sync.group(2) if m_cam_sync else None,
-        "camZKey": m_cam_sync.group(3) if m_cam_sync else None,
-        "lbPkt": int(m_p_lb.group(1)) if m_p_lb else None,
-        "createPkt": int(m_p_cr.group(1)) if m_p_cr else None,
-        "syncPkt": int(m_p_sy.group(1)) if m_p_sy else None,
-        "destroyPkt": int(m_p_ds.group(1)) if m_p_ds else None,
-        "destroyIdKey": m_p_ds.group(2) if m_p_ds else None,
-        "batchPkt": int(m_p_ba.group(1)) if m_p_ba else None,
-        "helloPkt": int(m_p_he.group(1)) if m_p_he else None,
-        "pingPkt": int(m_p_pi.group(2)) if m_p_pi else None,
-        "pongPkt": int(m_p_po.group(1)) if m_p_po else None,
-        "chalPkt": int(m_p_ch.group(1)) if m_p_ch else None,
-        "chalAnsPkt": int(m_p_ch.group(4)) if m_p_ch else None,
-        "chalInKey": m_p_ch.group(6) if m_p_ch else None,
-        "chalOutKey": m_p_ch.group(5) if m_p_ch else None,
-        "viewportPkt": int(m_p_vp.group(2)) if m_p_vp else None,
-        "vpWKey": m_p_vp.group(3) if m_p_vp else None,
-        "vpHKey": m_p_vp.group(4) if m_p_vp else None,
-        "specPkt": int(m_p_sp.group(2)) if m_p_sp else None,
-        "leaveSpecPkt": int(m_p_lsp.group(2)) if m_p_lsp else None,
-        "screenState": m_scr.group(1) if m_scr else None,
-        "xpGainCls": m_xp_cls.group(1) if m_xp_cls else None,
-    }
-
-    regex_filled = False
-    if ast_res is not None:
-        def _pick(a_val, r_val):
-            nonlocal regex_filled
-            if a_val is not None:
-                return a_val
-            if r_val is not None:
-                regex_filled = True
-            return r_val
-
-        game_obj = _pick(ast_res.get("game_obj"), game_obj)
-        entity_map_cls = _pick(ast_res.get("entity_map_cls"), entity_map_cls)
-        a_cam = ast_res.get("cam") or {}
-        for k in cam_fields:
-            cam_fields[k] = _pick(a_cam.get(k), cam_fields[k])
-        a_game = ast_res.get("game") or {}
-        for k in game_props:
-            game_props[k] = _pick(a_game.get(k), game_props[k])
-        a_chat = ast_res.get("chat") or {}
-        for k in chat_syms:
-            chat_syms[k] = _pick(a_chat.get(k), chat_syms[k])
-        a_ent = ast_res.get("entity") or {}
-        for k in (
-            "resDot", "badge", "animUpdate", "holeVis", "opacityGetter",
-            "divingAlphaGetter", "entTick", "netCls", "speedProp", "boostingProp",
-            "lowResProp", "hpHeightProp", "roundRectFn", "p1BitesProp", "p2BitesProp",
-            "inViewFn", "hideBaseProp", "fxVisFn", "gfxArr", "setOwnerPosFn",
-        ):
-            entity_syms[k] = _pick(a_ent.get(k), entity_syms[k])
-        a_bf = a_ent.get("baseFields") or []
-        if a_bf:
-            entity_syms["baseFields"] = sorted(set(a_bf) | set(entity_syms["baseFields"]))
-        elif entity_syms["baseFields"]:
-            regex_filled = True
-        a_skin = ast_res.get("skin") or {}
-        for k in skin_syms:
-            skin_syms[k] = _pick(a_skin.get(k), skin_syms[k])
-        a_ml = ast_res.get("movlock") or {}
-        for k in movlock_syms:
-            movlock_syms[k] = _pick(a_ml.get(k), movlock_syms[k])
-        a_mm = ast_res.get("minimap") or {}
-        for k in minimap_syms:
-            minimap_syms[k] = _pick(a_mm.get(k), minimap_syms[k])
-        a_sp = ast_res.get("spec") or {}
-        for k in spec_syms:
-            spec_syms[k] = _pick(a_sp.get(k), spec_syms[k])
-        detection_mode = "ast+regex" if regex_filled else "ast"
-    else:
-        detection_mode = "regex"
-
-    fallbacks: list[str] = []
-    if not game_obj:
-        fallbacks.append("game_obj")
-    if not entity_map_cls:
-        fallbacks.append("entity_map_cls")
-    for k in ("sizeVec", "left", "right", "top", "bottom"):
-        if not cam_fields.get(k):
-            fallbacks.append(f"cam.{k}")
-    for k in ("classes", "settings", "network", "loop", "camera", "map", "player", "config", "playerId", "setPlayer", "minimap"):
-        if not game_props.get(k):
-            fallbacks.append(f"game.{k}")
-    if not (chat_syms.get("sendFn") and chat_syms.get("pkt") is not None and chat_syms.get("key")):
-        fallbacks.append("chat")
-    for k in ("resDot", "badge", "animUpdate", "holeVis"):
-        if not entity_syms.get(k):
-            fallbacks.append(f"entity.{k}")
-    if not entity_syms.get("baseFields"):
-        fallbacks.append("entity.baseFields")
-    for k in ("wbCls", "skinPath", "speciesEnum", "texLoad", "hudState", "fbPathFn"):
-        if not skin_syms.get(k):
-            fallbacks.append(f"skin.{k}")
-    for k in (
-        "input", "movLock", "sendPtr", "rateFn", "ptrNextAt", "ptrPos",
-        "screenToWorld", "ptrPrevX", "ptrPrevY", "lockPkt", "lockKey",
-        "ptrPkt", "ptrXKey", "ptrYKey",
-    ):
-        if movlock_syms.get(k) is None:
-            fallbacks.append(f"movlock.{k}")
-    for k in ("prop", "worldToMinimap", "tex"):
-        if not minimap_syms.get(k):
-            fallbacks.append(f"minimap.{k}")
-    for k in (
-        "readerCls", "batchFn", "ucCls", "dec1", "dec2", "netCls", "sendStaticFn",
-        "rawWs", "subprotoFn", "appendTicketFn", "fluxV4UrlFn", "fluxV4Fn",
-        "clientVerFn", "platformFn", "entityTypeEnum", "foodEnum", "abilEnum", "wqProp",
-        "camPkt", "camXKey", "camYKey", "camZKey", "lbPkt", "createPkt", "syncPkt",
-        "destroyPkt", "destroyIdKey", "batchPkt", "helloPkt", "pingPkt", "chalPkt", "chalAnsPkt",
-        "chalInKey", "chalOutKey", "viewportPkt", "vpWKey", "vpHKey", "specPkt",
-    ):
-        if spec_syms.get(k) is None:
-            fallbacks.append(f"spec.{k}")
-
-    res = {
-        "game_obj":       game_obj,
-        "entity_map_cls": entity_map_cls,
-        "cam":            cam_fields,
-        "game":           game_props,
-        "chat":           chat_syms,
-        "entity":         entity_syms,
-        "skin":           skin_syms,
-        "movlock":        movlock_syms,
-        "minimap":        minimap_syms,
-        "spec":           spec_syms,
-        "fallbacks":      fallbacks,
-        "detection_mode": detection_mode,
-    }
-    res["caps"] = compute_capabilities(res)
-    return res
-
-def _absolutize_module_specifier(spec: str, base_url: str, dynamic_ctx: bool = False) -> str | None:
-
-    base = base_url.rstrip("/") + "/"
-    if spec.startswith("../packages/"):
-        return base + "packages/" + spec[len("../packages/"):]
-    if spec.startswith("./packages/"):
-        return base + "packages/" + spec[len("./packages/"):]
-    if spec.startswith("./c/"):
-        return base + "c/" + spec[len("./c/"):]
-    if spec.startswith("./"):
-        rest = spec[2:]
-        if rest and not any(ch.isspace() for ch in rest) and (rest.endswith(".js") or rest.endswith(".css")):
-            return base + "c/" + rest
-    if dynamic_ctx:
-        m_ext = re.match(r'^chrome-extension://[a-z0-9]+/([A-Za-z0-9_\-]+\.js)$', spec)
-        if m_ext:
-            return base + "c/" + m_ext.group(1)
-    return None
-
-_STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'')
-
-def _scan_js_string_literal(src: str, pos: int, n: int) -> tuple[int, str]:
-
-    m = _STRING_LIT_RE.match(src, pos)
-    if m:
-        end = m.end()
-        return end, src[pos + 1 : end - 1]
-    q = src[pos]
-    j = pos + 1
-    while j < n:
-        c = src[j]
-        if c == "\\":
-            j += 2
-        elif c == q:
-            return j + 1, src[pos + 1 : j]
-        else:
-            j += 1
-    return n, src[pos + 1 :]
-
-def _scan_static_template_literal(src: str, pos: int, n: int) -> tuple[int, str | None]:
-
-    j = pos + 1
-    has_expr = False
-    expr_brace_depth = 0
-    in_expr = False
-    while j < n:
-        c = src[j]
-        if not in_expr:
-            if c == "\\":
-                j += 2
-                continue
-            if c == "`":
-                return j + 1, None if has_expr else src[pos + 1 : j]
-            if c == "$" and j + 1 < n and src[j + 1] == "{":
-                has_expr = True
-                in_expr = True
-                expr_brace_depth = 1
-                j += 2
-                continue
-            j += 1
-        else:
-            if c in ('"', "'"):
-                j, _ = _scan_js_string_literal(src, j, n)
-                continue
-            if c == "`":
-                j, _ = _scan_static_template_literal(src, j, n)
-                continue
-            if c == "{":
-                expr_brace_depth += 1
-            elif c == "}":
-                expr_brace_depth -= 1
-                if expr_brace_depth == 0:
-                    in_expr = False
-            j += 1
-    return n, None
-
-def _rewrite_array_literal_specs(src: str, arr_start: int, base_url: str) -> tuple[int, list[tuple[int, int, str]]]:
-
-    n = len(src)
-    edits: list[tuple[int, int, str]] = []
-    i = arr_start + 1
-    depth = 1
-    while i < n and depth > 0:
-        c = src[i]
-        if c.isspace():
-            i += 1
-        elif c in ('"', "'"):
-            end, val = _scan_js_string_literal(src, i, n)
-            new_url = _absolutize_module_specifier(val, base_url, dynamic_ctx=False)
-            if new_url:
-                edits.append((i, end, json.dumps(new_url)))
-            i = end
-        elif c == "[":
-            depth += 1
-            i += 1
-        elif c == "]":
-            depth -= 1
-            i += 1
-        else:
-            i += 1
-    return i, edits
-
-def fix_relative_imports(src: str, base_url: str = "https://mope.io/") -> tuple[str, int]:
-
-    n = len(src)
-    edits: list[tuple[int, int, str]] = []
-    i = 0
-    prev_can_be_regex = True
-    prev_sig_char = ""
-
-    awaiting_from_or_spec = False
-    stmt_brace_depth = 0
-
-    def _peek_non_ws(idx: int) -> int:
-        while idx < n:
-            if src[idx].isspace():
-                idx += 1
-            elif src[idx:idx + 2] == "//":
-                nl = src.find("\n", idx + 2)
-                idx = n if nl == -1 else nl + 1
-            elif src[idx:idx + 2] == "/*":
-                ec = src.find("*/", idx + 2)
-                idx = n if ec == -1 else ec + 2
-            else:
-                break
-        return idx
-
-    while i < n:
-        ch = src[i]
-        if ch.isspace():
-            i += 1
-            continue
-
-        if ch == "/":
-            nxt = src[i + 1] if i + 1 < n else ""
-            if nxt == "/":
-                nl = src.find("\n", i + 2)
-                i = n if nl == -1 else nl + 1
-                continue
-            if nxt == "*":
-                ec = src.find("*/", i + 2)
-                i = n if ec == -1 else ec + 2
-                continue
-            if prev_can_be_regex:
-                i = _skip_js_regex(src, i, n)
-                prev_can_be_regex = False
-                prev_sig_char = "/"
-                continue
-            prev_can_be_regex = True
-            prev_sig_char = "/"
-            i += 1
-            continue
-
-        if ch in ('"', "'"):
-            end, val = _scan_js_string_literal(src, i, n)
-            if awaiting_from_or_spec:
-                new_url = _absolutize_module_specifier(val, base_url, dynamic_ctx=False)
-                if new_url:
-                    edits.append((i, end, json.dumps(new_url)))
-                awaiting_from_or_spec = False
-            i = end
-            prev_can_be_regex = False
-            prev_sig_char = '"'
-            continue
-
-        if ch == "`":
-            end, _ = _scan_static_template_literal(src, i, n)
-            awaiting_from_or_spec = False
-            i = end
-            prev_can_be_regex = False
-            prev_sig_char = "`"
-            continue
-
-        if ch.isalpha() or ch in ("_", "$"):
-            start = i
-            i += 1
-            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
-                i += 1
-            word = src[start:i]
-            nx = _peek_non_ws(i)
-            next_ch = src[nx] if nx < n else ""
-
-            if word == "__vite__mapDeps" and prev_sig_char != "." and next_ch == "=":
-                scan_i = nx + 1
-                limit = min(n, scan_i + 4096)
-                paren_depth = 0
-                while scan_i < limit:
-                    sc = src[scan_i]
-                    if sc in ('"', "'"):
-                        scan_i, _ = _scan_js_string_literal(src, scan_i, n)
-                        continue
-                    if sc == "(":
-                        paren_depth += 1
-                    elif sc == ")":
-                        if paren_depth == 0:
-                            break
-                        paren_depth -= 1
-                    elif sc == ";" and paren_depth == 0:
-                        break
-                    elif sc == "[":
-                        end_arr, arr_edits = _rewrite_array_literal_specs(src, scan_i, base_url)
-                        edits.extend(arr_edits)
-                        scan_i = end_arr
-                        continue
-                    scan_i += 1
-
-            elif word in ("import", "export") and prev_sig_char != "." and next_ch != ":":
-                if word == "import" and next_ch == "(":
-                    arg_i = _peek_non_ws(nx + 1)
-                    if arg_i < n and src[arg_i] in ('"', "'", "`"):
-                        if src[arg_i] == "`":
-                            end, val = _scan_static_template_literal(src, arg_i, n)
-                        else:
-                            end, val = _scan_js_string_literal(src, arg_i, n)
-                        if val is not None:
-                            after = _peek_non_ws(end)
-                            if after < n and src[after] in (")", ","):
-                                new_url = _absolutize_module_specifier(val, base_url, dynamic_ctx=True)
-                                if new_url:
-                                    edits.append((arg_i, end, json.dumps(new_url)))
-                elif next_ch != ".":
-
-                    awaiting_from_or_spec = True
-                    stmt_brace_depth = 0
-            elif awaiting_from_or_spec and word == "from" and stmt_brace_depth == 0:
-                if nx < n and src[nx] in ('"', "'"):
-                    end, val = _scan_js_string_literal(src, nx, n)
-                    new_url = _absolutize_module_specifier(val, base_url, dynamic_ctx=False)
-                    if new_url:
-                        edits.append((nx, end, json.dumps(new_url)))
-                    awaiting_from_or_spec = False
-                    i = end
-                    prev_can_be_regex = False
-                    prev_sig_char = '"'
-                    continue
-            elif awaiting_from_or_spec and word in ("function", "class", "const", "let", "var", "async", "default") and stmt_brace_depth == 0:
-
-                if word != "default":
-                    awaiting_from_or_spec = False
-
-            prev_can_be_regex = word in _REGEX_PREFIX_WORDS
-            prev_sig_char = word[-1]
-            continue
-
-        if ch.isdigit():
-            i += 1
-            while i < n and (src[i].isalnum() or src[i] in (".", "_")):
-                i += 1
-            prev_can_be_regex = False
-            prev_sig_char = "0"
-            continue
-
-        if awaiting_from_or_spec:
-            if ch == "{":
-                stmt_brace_depth += 1
-            elif ch == "}":
-                stmt_brace_depth = max(0, stmt_brace_depth - 1)
-            elif ch == ";" and stmt_brace_depth == 0:
-                awaiting_from_or_spec = False
-
-        if ch in (")", "]"):
-            prev_can_be_regex = False
-        elif ch in ("+", "-") and i + 1 < n and src[i + 1] == ch:
-            prev_can_be_regex = False
-            prev_sig_char = ch
-            i += 2
-            continue
-        else:
-            prev_can_be_regex = ch in _REGEX_PREFIX_CHARS
-
-        prev_sig_char = ch
-        i += 1
-
-    if not edits:
-        return src, 0
-
-    edits.sort(key=lambda e: e[0])
-    parts: list[str] = []
-    cursor = 0
-    for start, end, repl in edits:
-        if start < cursor:
-            continue
-        parts.append(src[cursor:start])
-        parts.append(repl)
-        cursor = end
-    parts.append(src[cursor:])
-    return "".join(parts), len(edits)
-
-def validate_js_syntax(file_path: Path) -> bool:
-
-    node = shutil.which("node")
-    if not node:
-        print("  [!] Node.js not found in PATH, skipping syntax validation.")
-        return True
-
-    data = file_path.read_bytes()
-
-    proc = subprocess.run(
-        [node, "--input-type=module", "--check"],
-        input=data,
-        capture_output=True,
-    )
-    if proc.returncode == 0:
-        print("  Syntax validation passed successfully.")
-        return True
-
-    proc_cjs = subprocess.run([node, "-c", str(file_path)], capture_output=True, text=True)
-    if proc_cjs.returncode == 0:
-        print("  Syntax validation passed successfully (classic mode).")
-        return True
-
-    err = proc.stderr.decode(errors="replace").strip() or proc_cjs.stderr.strip()
-    print(f"  [!] Syntax validation failed!\n{err}")
-    return False
-
-def validate_mope_runtime(
-    file_path: Path,
-    bundle_url: str | None = None,
-    target_url: str = "https://mope.io/",
-    duration: float = 5.0,
-    strict: bool = False,
-    expected_caps: dict[str, bool] | None = None,
-) -> bool:
-
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        print("  [!] Playwright not installed — skipping Mope.io runtime validation.", flush=True)
-        return not strict
-
-    print(f"  Validating runtime through mope.io ({duration:g}s)...", flush=True)
-    patched_bytes = file_path.read_bytes()
-    target_clean_url = bundle_url.split("?")[0] if bundle_url else None
-
-    injected = False
-    page_errors: list[str] = []
-    ignored_errors: list[str] = []
-    chunk_errors: list[str] = []
-    cf_blocked = False
-    health: dict = {}
-
-    NOISE_TOKENS = (
-        "browsingtopics",
-        "nitropay",
-        "nitroad",
-        "scalibur",
-        "rubicon",
-        "id5",
-        "captify",
-        "pubads",
-        "arcspan",
-        "googlesyndication",
-        "doubleclick",
-        "googletagmanager",
-        "adservice",
-        "adscend",
-        "xsolla",
-        "crazygames",
-        "fundingchoices",
-    )
-
-    def _on_page_error(err) -> None:
-        msg = str(err)
-        stack = getattr(err, "stack", "") or ""
-        combined = f"{msg}\n{stack}".lower()
-        if any(tok in combined for tok in NOISE_TOKENS):
-            ignored_errors.append(msg.splitlines()[0])
-            return
-        urls = re.findall(r'https?://[^\s)\]]+', stack)
-        if urls and not any("mope.io" in u.lower() for u in urls):
-            ignored_errors.append(msg.splitlines()[0])
-            return
-        page_errors.append(msg)
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--use-gl=angle",
-                    "--use-angle=swiftshader",
-                    "--enable-webgl",
-                    "--ignore-gpu-blocklist",
-                    "--no-sandbox",
-                ],
-            )
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/128.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1280, "height": 720},
-            )
-
-            def _handle_js(route):
-                nonlocal injected
-                req_url = route.request.url
-                clean_url = req_url.split("?")[0]
-                if injected:
-                    route.continue_()
-                    return
-                if target_clean_url and clean_url == target_clean_url:
-                    injected = True
-                    route.fulfill(
-                        status=200,
-                        content_type="application/javascript; charset=utf-8",
-                        body=patched_bytes,
-                    )
-                    return
-                if not target_clean_url and "mope.io/" in clean_url and "/packages/" not in clean_url:
-                    try:
-                        resp = route.fetch()
-                        if len(resp.body()) >= 50_000:
-                            injected = True
-                            route.fulfill(
-                                status=200,
-                                headers=resp.headers,
-                                content_type="application/javascript; charset=utf-8",
-                                body=patched_bytes,
-                            )
-                            return
-                        route.fulfill(response=resp)
-                        return
-                    except Exception:
-                        pass
-                route.continue_()
-
-            context.route(lambda u: urlparse(u).path.endswith(".js"), _handle_js)
-            page = context.new_page()
-            page.on("pageerror", _on_page_error)
-            page.on(
-                "response",
-                lambda resp: chunk_errors.append(f"HTTP {resp.status}: {resp.url}")
-                if resp.status >= 400 and ("mope.io/c/" in resp.url or "mope.io/packages/" in resp.url)
-                else None,
-            )
-
-            page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
-
-            deadline = page.wait_for_timeout
-            for _ in range(60):
-                try:
-                    title = page.title()
-                    if "just a moment" in title.lower() or page.locator("#challenge-running, #cf-challenge-running").count() > 0:
-                        cf_blocked = True
-                        break
-                except Exception:
-                    pass
-                if injected:
-                    try:
-                        mounted = page.evaluate(
-                            "() => !!document.getElementById('xeno-host')?.shadowRoot?.getElementById('xeno-gui')"
-                        )
-                        if mounted:
-                            break
-                    except Exception:
-                        pass
-                deadline(250)
-
-            smoke: dict = {}
-            if injected and not cf_blocked:
-                page.wait_for_timeout(max(0, int(duration * 1000)))
-                try:
-                    health = page.evaluate(
-                        """() => {
-                            const host = document.getElementById('xeno-host');
-                            const sr = host && host.shadowRoot;
-                            let diag = null;
-                            try { diag = window.__XENO_DIAG__ || null; } catch (e) {}
-                            return {
-                                hasHost: !!host,
-                                hasShadow: !!sr,
-                                hasGui: !!(sr && sr.getElementById('xeno-gui')),
-                                hasFab: !!(sr && sr.getElementById('open-fab')),
-                                hasStyle: !!(sr && sr.getElementById('xeno-v2-style')),
-                                hasCanvas: !!document.querySelector('canvas'),
-                                diag,
-                            };
-                        }"""
-                    )
-                except Exception as eval_err:
-                    page_errors.append(f"DOM health check error: {eval_err}")
-
-                if health.get("hasGui"):
-                    try:
-                        smoke = page.evaluate(
-                            """async () => {
-                                const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-                                const sr = document.getElementById('xeno-host')?.shadowRoot;
-                                if (!sr) return { ok: false, error: 'shadowRoot missing' };
-                                const gui = sr.getElementById('xeno-gui');
-                                const fab = sr.getElementById('open-fab');
-                                if (!gui) return { ok: false, error: '#xeno-gui missing' };
-
-                                for (let i = 0; i < 16; i++) {
-                                    if (!gui.classList.contains('hidden')) break;
-                                    if (!sr.getElementById('intro-bg') && fab && !fab.classList.contains('hidden')) {
-                                        fab.click();
-                                        await sleep(60);
-                                        break;
-                                    }
-                                    await sleep(200);
-                                }
-                                if (gui.classList.contains('hidden')) {
-                                    gui.classList.remove('hidden');
-                                    gui.style.pointerEvents = 'auto';
-                                }
-
-                                const caps = (window.__XENO_DIAG__ && window.__XENO_DIAG__.caps) || {};
-
-                                let hideWorldToggled = null;
-                                const hwToggle = sr.getElementById('xeno-toggle-hideworld');
-                                if (caps.hideWorld && hwToggle) {
-                                    const before = hwToggle.classList.contains('on');
-                                    hwToggle.click();
-                                    await sleep(30);
-                                    hideWorldToggled = (hwToggle.classList.contains('on') !== before);
-                                    if (!hideWorldToggled) return { ok: false, error: 'Hide World toggle did not change state' };
-                                }
-
-                                let zoomChanged = null;
-                                const zoomInput = sr.querySelector('#xeno-slider-zoom input.slider-input');
-                                if (caps.zoom && zoomInput) {
-                                    zoomInput.value = '2.1';
-                                    zoomInput.dispatchEvent(new Event('input', { bubbles: true }));
-                                    await sleep(30);
-                                    const raw = localStorage.getItem('xeno_modpack_cfg_v2');
-                                    const parsed = raw ? JSON.parse(raw) : {};
-                                    zoomChanged = Math.abs((parsed.zoomLevel || 0) - 2.1) < 0.05;
-                                    if (!zoomChanged) return { ok: false, error: 'Zoom slider did not persist zoomLevel=2.1' };
-                                }
-
-                                const langItems = sr.querySelectorAll('#xeno-dropdown-lang .dropdown-item');
-                                const arItem = Array.from(langItems).find(el => (el.textContent || '').includes('(AR)'));
-                                if (!arItem) return { ok: false, error: 'Arabic language item not found' };
-                                arItem.click();
-                                await sleep(30);
-                                const contentArea = gui.querySelector('.content-area');
-                                const rtlOk = !!(contentArea && contentArea.dir === 'rtl');
-                                if (!rtlOk) return { ok: false, error: 'Arabic language did not set content-area dir=rtl' };
-
-                                const resetBtn = sr.getElementById('xeno-btn-reset');
-                                if (!resetBtn) return { ok: false, error: '#xeno-btn-reset missing' };
-                                resetBtn.click();
-                                await sleep(40);
-                                const ltrOk = !!(contentArea && contentArea.dir === 'ltr');
-                                const rawAfter = localStorage.getItem('xeno_modpack_cfg_v2');
-                                const cfgAfter = rawAfter ? JSON.parse(rawAfter) : {};
-                                const resetOk = ltrOk && cfgAfter.currentLang === 'en' && Math.abs((cfgAfter.zoomLevel || 0) - 1.5) < 0.05 && !cfgAfter.hideWorldEnabled;
-                                if (!resetOk) {
-                                    return { ok: false, error: 'Reset Defaults did not restore expected state', cfgAfter, ltrOk };
-                                }
-                                return { ok: true, hideWorldToggled, zoomChanged, rtlOk, resetOk };
-                            }"""
-                        )
-                    except Exception as smoke_err:
-                        smoke = {"ok": False, "error": str(smoke_err)}
-
-            context.close()
-            browser.close()
-    except Exception as exc:
-        msg = str(exc).splitlines()[0]
-        print(f"  [!] Mope.io runtime validation skipped ({msg}).", flush=True)
-        return not strict
-
-    if not injected:
-        reason = "Cloudflare challenge blocked headless browser" if cf_blocked else "main bundle was not intercepted"
-        print(f"  [!] Mope.io runtime validation skipped ({reason}).", flush=True)
-        return not strict
-
-    failures: list[str] = []
-    if page_errors:
-        failures.extend(f"Uncaught error: {e}" for e in page_errors)
-    if chunk_errors:
-        failures.extend(f"Chunk load failed: {e}" for e in chunk_errors)
-    if not health.get("hasHost") or not health.get("hasShadow") or not health.get("hasGui") or not health.get("hasStyle"):
-        failures.append("Xeno Shadow DOM GUI failed to mount (#xeno-host / #xeno-gui missing)")
-
-    diag = health.get("diag")
-    if isinstance(diag, dict):
-        if not diag.get("gameObjOk"):
-            failures.append("__XENO_DIAG__.gameObjOk is false")
-        if not diag.get("hasShadowHost") or not diag.get("hasShadowGui"):
-            failures.append("__XENO_DIAG__ reports missing Shadow DOM host/gui")
-        caps = diag.get("caps") or expected_caps or {}
-        if caps.get("zoom") and (not diag.get("cameraUpdateOk") or not diag.get("cameraSizeVecOk")):
-            failures.append("__XENO_DIAG__ zoom contract failed (cameraUpdateOk / cameraSizeVecOk)")
-        if caps.get("entityHooks") and not diag.get("dsProtoOk"):
-            failures.append("__XENO_DIAG__ entityHooks contract failed (dsProtoOk)")
-        if caps.get("skin") and not diag.get("wbProtoOk"):
-            failures.append("__XENO_DIAG__ skin contract failed (wbProtoOk)")
-        if caps.get("chatTrans") and not diag.get("chatSendOk"):
-            failures.append("__XENO_DIAG__ chatTrans contract failed (chatSendOk)")
-        if caps.get("movlock") and not diag.get("movLockOk"):
-            failures.append("__XENO_DIAG__ movlock contract failed (movLockOk)")
-    else:
-        failures.append("window.__XENO_DIAG__ not exposed")
-
-    if not smoke.get("ok"):
-        failures.append(f"GUI smoke test failed: {smoke.get('error', 'unknown error')}")
-
-    if failures:
-        print("  [!] Mope.io runtime validation failed!", flush=True)
-        for line in failures:
-            print(f"      {line}", flush=True)
-        return False
-
-    ignored_note = f", {len(ignored_errors)} native/ad noise ignored" if ignored_errors else ""
-    print(
-        f"  Mope.io runtime validation passed ({duration:g}s live check, Shadow DOM + __XENO_DIAG__ + GUI smoke OK, 0 mod errors{ignored_note}).",
-        flush=True,
-    )
-    return True
-
-_IMPORT_AS_RE = re.compile(r"^([A-Za-z0-9_$]+|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')\s+as\s+([A-Za-z0-9_$]+)$")
-
-def _convert_static_import_clause(clause: str, spec_lit: str, opts_lit: str | None = None) -> str:
-    call = f"await import({spec_lit}, {opts_lit})" if opts_lit else f"await import({spec_lit})"
-    c = clause.strip()
-    if not c:
-        return f"{call};"
-    if c.startswith("*"):
-        m_ns = re.match(r"^\*\s*as\s+([A-Za-z0-9_$]+)$", c)
-        if m_ns:
-            return f"const {m_ns.group(1)}={call};"
-        return f"{call};"
-
-    def _conv_named(inner: str) -> list[str]:
-        items: list[str] = []
-        for raw_part in inner.split(","):
-            p = raw_part.strip()
-            if not p:
-                continue
-            m_as = _IMPORT_AS_RE.match(p)
-            if m_as:
-                k, alias = m_as.group(1), m_as.group(2)
-                items.append(k if k == alias else f"{k}:{alias}")
-            else:
-                items.append(p)
-        return items
-
-    if c.startswith("{") and c.endswith("}"):
-        items = _conv_named(c[1:-1])
-        if not items:
-            return f"{call};"
-        return "const{" + ",".join(items) + "}=" + call + ";"
-    m_def_ns = re.match(r"^([A-Za-z0-9_$]+)\s*,\s*\*\s*as\s+([A-Za-z0-9_$]+)$", c)
-    if m_def_ns:
-        d_id, ns_id = m_def_ns.group(1), m_def_ns.group(2)
-        return f"const {ns_id}={call},{d_id}={ns_id}.default;"
-    m_def_named = re.match(r"^([A-Za-z0-9_$]+)\s*,\s*\{(.*)\}$", c, flags=re.S)
-    if m_def_named:
-        d_id, inner = m_def_named.group(1), m_def_named.group(2)
-        items = [f"default:{d_id}"] + _conv_named(inner)
-        return "const{" + ",".join(items) + "}=" + call + ";"
-    if re.match(r"^[A-Za-z0-9_$]+$", c):
-        return f"const{{default:{c}}}={call};"
-    return f"{call};"
-
-def _rewrite_top_level_esm_imports(src: str) -> tuple[str, list[str]]:
-    n = len(src)
-    i = 0
-    prev_can_be_regex = True
-    prev_sig_char = ""
-    brace_depth = 0
-    paren_depth = 0
-    bracket_depth = 0
-    tpl_depths: list[int] = []
-    in_template = False
-    removals: list[tuple[int, int]] = []
-    converted: list[str] = []
-
-    def _peek_non_ws(idx: int) -> int:
-        while idx < n:
-            if src[idx].isspace():
-                idx += 1
-            elif src[idx:idx + 2] == "//":
-                nl = src.find("\n", idx + 2)
-                idx = n if nl == -1 else nl + 1
-            elif src[idx:idx + 2] == "/*":
-                ec = src.find("*/", idx + 2)
-                idx = n if ec == -1 else ec + 2
-            else:
-                break
-        return idx
-
-    while i < n:
-        ch = src[i]
-        if in_template:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == "`":
-                in_template = False
-                prev_can_be_regex = False
-                prev_sig_char = "`"
-                i += 1
-                continue
-            if ch == "$" and i + 1 < n and src[i + 1] == "{":
-                in_template = False
-                brace_depth += 1
-                tpl_depths.append(brace_depth)
-                prev_can_be_regex = True
-                prev_sig_char = "{"
-                i += 2
-                continue
-            i += 1
-            continue
-        if ch.isspace():
-            i += 1
-            continue
-        if ch == "/":
-            nxt = src[i + 1] if i + 1 < n else ""
-            if nxt == "/":
-                nl = src.find("\n", i + 2)
-                i = n if nl == -1 else nl + 1
-                continue
-            if nxt == "*":
-                ec = src.find("*/", i + 2)
-                i = n if ec == -1 else ec + 2
-                continue
-            if prev_can_be_regex:
-                i = _skip_js_regex(src, i, n)
-                prev_can_be_regex = False
-                prev_sig_char = "/"
-                continue
-            prev_can_be_regex = True
-            prev_sig_char = "/"
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            i, _ = _scan_js_string_literal(src, i, n)
-            prev_can_be_regex = False
-            prev_sig_char = '"'
-            continue
-        if ch == "`":
-            in_template = True
-            i += 1
-            continue
-        if ch == "{":
-            brace_depth += 1
-            prev_can_be_regex = True
-            prev_sig_char = "{"
-            i += 1
-            continue
-        if ch == "}":
-            if tpl_depths and brace_depth == tpl_depths[-1]:
-                tpl_depths.pop()
-                brace_depth -= 1
-                in_template = True
-                i += 1
-                continue
-            brace_depth = max(0, brace_depth - 1)
-            prev_can_be_regex = False
-            prev_sig_char = "}"
-            i += 1
-            continue
-        if ch == "(":
-            paren_depth += 1
-            prev_can_be_regex = True
-            prev_sig_char = "("
-            i += 1
-            continue
-        if ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-            prev_can_be_regex = False
-            prev_sig_char = ")"
-            i += 1
-            continue
-        if ch == "[":
-            bracket_depth += 1
-            prev_can_be_regex = True
-            prev_sig_char = "["
-            i += 1
-            continue
-        if ch == "]":
-            bracket_depth = max(0, bracket_depth - 1)
-            prev_can_be_regex = False
-            prev_sig_char = "]"
-            i += 1
-            continue
-
-        if ch.isalpha() or ch in ("_", "$"):
-            start = i
-            i += 1
-            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
-                i += 1
-            word = src[start:i]
-            nx = _peek_non_ws(i)
-            next_ch = src[nx] if nx < n else ""
-            if (
-                word == "import"
-                and brace_depth == 0
-                and paren_depth == 0
-                and bracket_depth == 0
-                and prev_sig_char != "."
-                and next_ch not in ("(", ".", ":")
-            ):
-                if next_ch in ('"', "'"):
-                    spec_end, _ = _scan_js_string_literal(src, nx, n)
-                    spec_lit = src[nx:spec_end]
-                    opts_lit = None
-                    j = _peek_non_ws(spec_end)
-                    if src[j:j + 4] == "with" or src[j:j + 6] == "assert":
-                        kw_end = j + (4 if src[j:j + 4] == "with" else 6)
-                        ob = _peek_non_ws(kw_end)
-                        if ob < n and src[ob] == "{":
-                            blk = _extract_braced_block(src, ob)
-                            if blk:
-                                opts_lit = "{with:" + blk + "}" if src[j:j + 4] == "with" else "{assert:" + blk + "}"
-                                j = _peek_non_ws(ob + len(blk))
-                    stmt_end = j + 1 if j < n and src[j] == ";" else j
-                    removals.append((start, stmt_end))
-                    converted.append(_convert_static_import_clause("", spec_lit, opts_lit))
-                    i = stmt_end
-                    prev_can_be_regex = True
-                    prev_sig_char = ";"
-                    continue
-                j = nx
-                clause_start = j
-                from_pos = -1
-                b_d = 0
-                while j < n:
-                    sc = src[j]
-                    if sc in ('"', "'"):
-                        j, _ = _scan_js_string_literal(src, j, n)
-                        continue
-                    if sc == "{":
-                        b_d += 1
-                        j += 1
-                        continue
-                    if sc == "}":
-                        b_d = max(0, b_d - 1)
-                        j += 1
-                        continue
-                    if sc == ";" and b_d == 0:
-                        break
-                    if b_d == 0 and (sc.isalpha() or sc in ("_", "$")):
-                        ws = j
-                        j += 1
-                        while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
-                            j += 1
-                        if src[ws:j] == "from":
-                            from_pos = ws
-                            break
-                        continue
-                    j += 1
-                if from_pos != -1:
-                    clause = src[clause_start:from_pos]
-                    spec_pos = _peek_non_ws(from_pos + 4)
-                    if spec_pos < n and src[spec_pos] in ('"', "'"):
-                        spec_end, _ = _scan_js_string_literal(src, spec_pos, n)
-                        spec_lit = src[spec_pos:spec_end]
-                        opts_lit = None
-                        k = _peek_non_ws(spec_end)
-                        if src[k:k + 4] == "with" or src[k:k + 6] == "assert":
-                            kw_end = k + (4 if src[k:k + 4] == "with" else 6)
-                            ob = _peek_non_ws(kw_end)
-                            if ob < n and src[ob] == "{":
-                                blk = _extract_braced_block(src, ob)
-                                if blk:
-                                    opts_lit = "{with:" + blk + "}" if src[k:k + 4] == "with" else "{assert:" + blk + "}"
-                                    k = _peek_non_ws(ob + len(blk))
-                        stmt_end = k + 1 if k < n and src[k] == ";" else k
-                        removals.append((start, stmt_end))
-                        converted.append(_convert_static_import_clause(clause, spec_lit, opts_lit))
-                        i = stmt_end
-                        prev_can_be_regex = True
-                        prev_sig_char = ";"
-                        continue
-            prev_can_be_regex = word in _REGEX_PREFIX_WORDS
-            prev_sig_char = word[-1]
-            continue
-
-        if ch.isdigit():
-            i += 1
-            while i < n and (src[i].isalnum() or src[i] in (".", "_")):
-                i += 1
-            prev_can_be_regex = False
-            prev_sig_char = "0"
-            continue
-        if ch in ("+", "-") and i + 1 < n and src[i + 1] == ch:
-            prev_can_be_regex = False
-            prev_sig_char = ch
-            i += 2
-            continue
-        prev_can_be_regex = ch in _REGEX_PREFIX_CHARS
-        prev_sig_char = ch
-        i += 1
-
-    if not removals:
-        return src, []
-    parts: list[str] = []
-    cur = 0
-    for rs, re_pos in removals:
-        parts.append(src[cur:rs])
-        cur = re_pos
-    parts.append(src[cur:])
-    stripped_src = "".join(parts).lstrip("\r\n")
-    return stripped_src, converted
-
-def inject(
-    src: str,
-    allow_missing: bool = False,
-    report_out: dict | None = None,
-    extra_chunks: list[str] | None = None,
-    strict_anchors: bool = False,
-    quiet_report: bool = False,
-    mod_version: str | None = None,
-) -> str:
-    if not quiet_report:
-        print("=== AUTO-DETECT REPORT ===")
-
-    marker_idx = src.rfind(MOD_START_MARKER)
-    if marker_idx != -1:
-        if not quiet_report:
-            print(f"  Idempotency: removed prior mod payload at offset {marker_idx}.")
-        src = src[:marker_idx]
-    pre_s = src.find(PRE_ADBLOCK_START_MARKER)
-    pre_e = src.find(PRE_ADBLOCK_END_MARKER)
-    if pre_s != -1 and pre_e != -1 and pre_e > pre_s:
-        after_pre = src[pre_e + len(PRE_ADBLOCK_END_MARKER):].lstrip("\r\n")
-        src = src[:pre_s] + after_pre
-
-    src, import_count = fix_relative_imports(src)
-    if not quiet_report:
-        if import_count > 0:
-            print(f"  Vite relative imports: Patched {import_count} paths -> absolute mope.io URLs.")
-        else:
-            print("  Vite relative imports: None found - assuming already absolute.")
-
-    syms = detect_symbols(src, extra_chunks=extra_chunks)
-    g = syms["game_obj"]
-    ds = syms["entity_map_cls"]
-    cam = syms["cam"]
-    gp = syms["game"]
-    ent = syms["entity"]
-    skin = syms["skin"]
-    ml = syms["movlock"]
-    mm = syms["minimap"]
-    sp = syms["spec"]
-    fb = syms["fallbacks"]
-    caps = syms.get("caps") or compute_capabilities(syms)
-    detection_mode = syms.get("detection_mode") or "regex"
-    degraded_caps = [k for k, v in caps.items() if not v]
-
-    spec_cfg = {
-        k: sp.get(k) for k in (
-            "sendStaticFn", "wqProp",
-            "camPkt", "camXKey", "camYKey", "camZKey",
-            "lbPkt", "createPkt", "syncPkt", "destroyPkt", "destroyIdKey",
-            "batchPkt", "helloPkt", "pingPkt", "pongPkt", "chalPkt", "chalAnsPkt", "chalInKey", "chalOutKey",
-            "viewportPkt", "vpWKey", "vpHKey", "specPkt", "leaveSpecPkt",
-        )
-    }
-
-    if report_out is not None:
-        report_out.clear()
-        report_out.update({
-            "idempotency_stripped": marker_idx != -1,
-            "idempotency_offset": marker_idx if marker_idx != -1 else None,
-            "import_rewrites": import_count,
-            "detection_mode": detection_mode,
-            "extra_chunks_count": len(extra_chunks or []),
-            "caps": caps,
-            "degraded_caps": degraded_caps,
-            "symbols": {
-                "game_obj": g,
-                "entity_map_cls": ds,
-                "cam": cam,
-                "game": gp,
-                "chat": syms["chat"],
-                "entity": {
-                    "resDot": ent["resDot"],
-                    "badge": ent["badge"],
-                    "animUpdate": ent["animUpdate"],
-                    "holeVis": ent["holeVis"],
-                    "divingAlphaGetter": ent["divingAlphaGetter"],
-                    "entTick": ent["entTick"],
-                    "speedProp": ent["speedProp"],
-                    "boostingProp": ent["boostingProp"],
-                    "lowResProp": ent["lowResProp"],
-                    "hpHeightProp": ent["hpHeightProp"],
-                    "roundRectFn": ent["roundRectFn"],
-                    "p1BitesProp": ent["p1BitesProp"],
-                    "p2BitesProp": ent["p2BitesProp"],
-                    "inViewFn": ent.get("inViewFn"),
-                    "hideBaseProp": ent.get("hideBaseProp"),
-                    "fxVisFn": ent.get("fxVisFn"),
-                    "gfxArr": ent.get("gfxArr"),
-                    "setOwnerPosFn": ent.get("setOwnerPosFn"),
-                    "baseFieldsCount": len(ent["baseFields"]),
-                },
-                "skin": skin,
-                "movlock": ml,
-                "minimap": mm,
-                "spec": sp,
-            },
-            "fallbacks": list(fb),
-            "ok": len(fb) == 0,
-        })
-
-    if not quiet_report:
-        caps_str = "  ".join(f"{k}={'OK' if v else 'OFF'}" for k, v in caps.items())
-        print(f"  Detection mode: {detection_mode}  (extra_chunks={len(extra_chunks or [])})")
-        print(f"  Capabilities:   {caps_str}")
-        print(f"  Game object:    '{g}'")
-        print(f"  Entity map cls: '{ds}'")
-        print(f"  Camera fields:  sizeVec={cam['sizeVec']}  left={cam['left']}  right={cam['right']}  top={cam['top']}  bottom={cam['bottom']}")
-        print(
-            f"  Game props:     camera={gp['camera']}  loop={gp['loop']}  loopRafCb={gp.get('loopRafCb')}  map={gp['map']}  "
-            f"settings={gp['settings']}  network={gp['network']}  player={gp['player']}  "
-            f"config={gp['config']}  playerId={gp['playerId']}  setPlayer={gp['setPlayer']}  minimap={gp.get('minimap')}  resProp={gp.get('resProp')}"
-        )
-        print(f"  Chat codec:     sendFn={syms['chat']['sendFn']}  pkt={syms['chat']['pkt']}  key={syms['chat']['key']}")
-        print(
-            f"  Entity fields:  resDot={ent['resDot']}  badge={ent['badge']}  animUpdate={ent['animUpdate']}  "
-            f"holeVis={ent['holeVis']}  diveAlpha={ent.get('divingAlphaGetter')}  entTick={ent.get('entTick')}  "
-            f"spd={ent.get('speedProp')}  boost={ent.get('boostingProp')}  lowRes={ent.get('lowResProp')}  "
-            f"hpH={ent.get('hpHeightProp')}  rrFn={ent.get('roundRectFn')}  bites=({ent.get('p1BitesProp')},{ent.get('p2BitesProp')})  "
-            f"inView={ent.get('inViewFn')}  hideBase={ent.get('hideBaseProp')}  fxVis={ent.get('fxVisFn')}  gfxArr={ent.get('gfxArr')}  baseFields={len(ent['baseFields'])}"
-        )
-        print(
-            f"  Skin engine:    wbCls={skin['wbCls']}  skinPath={skin['skinPath']}  "
-            f"speciesEnum={skin['speciesEnum']}  texLoad={skin['texLoad']}  "
-            f"hudState={skin['hudState']}  fbPathFn={skin['fbPathFn']}"
-        )
-        print(
-            f"  Movement lock:  input={ml['input']}  movLock={ml['movLock']}  sendPtr={ml['sendPtr']}  "
-            f"rateFn={ml['rateFn']}  ptrNextAt={ml['ptrNextAt']}  ptrPos={ml['ptrPos']}  "
-            f"screenToWorld={ml['screenToWorld']}  ptrPrevX={ml['ptrPrevX']}  ptrPrevY={ml['ptrPrevY']}  "
-            f"lockPkt={ml['lockPkt']}  lockKey={ml['lockKey']}  ptrPkt={ml['ptrPkt']}  "
-            f"ptrXKey={ml['ptrXKey']}  ptrYKey={ml['ptrYKey']}"
-        )
-        print(
-            f"  Minimap & Spec: prop={mm['prop']}  w2m={mm['worldToMinimap']}  tex={mm['tex']}  "
-            f"reader={sp['readerCls']}  batch={sp['batchFn']}  uc={sp['ucCls']}  jd={sp.get('jdCls')}  netCls={sp['netCls']}  "
-            f"rawWs={sp['rawWs']}  screen={sp.get('screenState')}  pkts=(cam={sp['camPkt']},lb={sp['lbPkt']},cr={sp['createPkt']},sy={sp['syncPkt']},ds={sp['destroyPkt']},sp={sp['specPkt']})"
-        )
-
-    if not g:
-        if not quiet_report:
-            print("  MISSING CORE ANCHOR: game_obj")
-            print("==========================")
-        if not allow_missing:
-            raise RuntimeError("Auto-detection missed core game_obj anchor (pass --allow-missing to override)")
-    elif fb:
-        if not quiet_report:
-            print(f"  MISSING ANCHORS: {', '.join(fb)}")
-            if degraded_caps:
-                print(f"  DEGRADED CAPABILITIES: {', '.join(degraded_caps)}")
-            print("==========================")
-        if strict_anchors and not allow_missing:
-            raise RuntimeError(f"Auto-detection missed anchors: {', '.join(fb)} (pass --allow-missing to override)")
-        if not quiet_report:
-            print(
-                f"  [!] Warning: continuing with degraded capabilities ({', '.join(degraded_caps) or 'none'})."
-            )
-    elif not quiet_report:
-        print("  OK all critical fields passed.")
-        print("==========================")
-
-    ent_cfg = {k: v for k, v in ent.items() if k != "netCls"}
-    cfg_json = json.dumps(
-        {
-            "cam": cam,
-            "game": gp,
-            "chat": syms["chat"],
-            "entity": ent_cfg,
-            "skin": {"skinPath": skin["skinPath"], "fbPathFn": skin["fbPathFn"], "skinUnloadFn": skin.get("skinUnloadFn")},
-            "movlock": ml,
-            "minimap": mm,
-            "spec": spec_cfg,
-            "caps": caps,
-        },
-        separators=(",", ":"),
-    )
-
-    g_expr = f"(typeof {g}!=='undefined'?{g}:null)" if g else "null"
-    ds_expr = f"(typeof {ds}!=='undefined'?{ds}:null)" if ds else "null"
-    wb_expr = f"typeof {skin['wbCls']}!=='undefined'?{skin['wbCls']}:null" if skin["wbCls"] else "null"
-    sp_expr = f"typeof {skin['speciesEnum']}!=='undefined'?{skin['speciesEnum']}:null" if skin["speciesEnum"] else "null"
-    tex_expr = f"typeof {skin['texLoad']}==='function'?{skin['texLoad']}:null" if skin["texLoad"] else "null"
-    hud_expr = f"typeof {skin['hudState']}!=='undefined'?{skin['hudState']}:null" if skin["hudState"] else "null"
-    net_expr = f"typeof {ent['netCls']}!=='undefined'?{ent['netCls']}:null" if ent.get("netCls") else "null"
-
-    def _ref(name: str | None) -> str:
-        return f"typeof {name}!=='undefined'?{name}:null" if name else "null"
-
-    spec_refs_js = (
-        f"{{Reader:{_ref(sp['readerCls'])},Batch:{_ref(sp['batchFn'])},Uc:{_ref(sp['ucCls'])},Jd:{_ref(sp['jdCls'])},"
-        f"Dec1:{_ref(sp['dec1'])},Dec2:{_ref(sp['dec2'])},Enc:{_ref(sp['enc'])},"
-        f"NetCls:{_ref(sp['netCls'])},RawWS:{_ref(sp['rawWs'])},subproto:{_ref(sp['subprotoFn'])},"
-        f"appendTicket:{_ref(sp['appendTicketFn'])},fluxV4Url:{_ref(sp['fluxV4UrlFn'])},"
-        f"fluxV4:{_ref(sp['fluxV4Fn'])},clientVer:{_ref(sp['clientVerFn'])},"
-        f"platform:{_ref(sp['platformFn'])},vid:{_ref(sp['vidFn'])},turnstile:{_ref(sp['turnstileFn'])},"
-        f"entTypes:{_ref(sp['entityTypeEnum'])},foodEnum:{_ref(sp['foodEnum'])},abilEnum:{_ref(sp['abilEnum'])},screenState:{_ref(sp.get('screenState'))},xpGainCls:{_ref(sp.get('xpGainCls'))}}}"
-    )
-
-    effective_version = (mod_version or XENO_MOD_VERSION).strip() or XENO_MOD_VERSION
-    mod_body = (
-        XENO_MOD_BODY
-        .replace("__XENO_PRE_ADBLOCK__", _XENO_ADBLOCK_PREINIT_JS)
-        .replace("__XENO_VERSION__", effective_version)
-        .replace("__XENO_MENU_LOGO_URI__", XENO_MENU_LOGO_URI)
-        .replace("__XENO_GUI_CSS__", json.dumps(_XENO_GUI_CSS))
-        .replace("__XENO_GUI_HTML__", json.dumps(_XENO_GUI_HTML))
-    )
-    payload = (
-        f"\n{MOD_START_MARKER}\n"
-        f"(function(__XENO_GAME__,__XENO_DS__,__XENO_SYM__,__XENO_SKIN__,__XENO_SPEC__){{\n"
-        f"{mod_body}\n"
-        f"}})"
-        f"({g_expr},"
-        f"{ds_expr},"
-        f"{cfg_json},"
-        f"{{wb:{wb_expr},species:{sp_expr},texLoad:{tex_expr},hud:{hud_expr},netCls:{net_expr}}},"
-        f"{spec_refs_js});\n"
-        f"{MOD_END_MARKER}\n"
-    )
-
-    src_clean = src.rstrip()
-    src_body, hoisted_imports = _rewrite_top_level_esm_imports(src_clean)
-    tex_fn = skin.get("texLoad")
-    if tex_fn:
-        m_tl = re.search(rf'(?:async\s+)?function\s+{re.escape(tex_fn)}\s*\([^)]*\)\s*\{{', src_body)
-        if m_tl:
-            tl_start = m_tl.end() - 1
-            tl_block = _extract_braced_block(src_body, tl_start)
-            if tl_block:
-                patched_tl = re.sub(r'(?<![.\w$])console\.(?:error|warn)\(', '(()=>{})(', tl_block)
-                if patched_tl != tl_block:
-                    src_body = src_body[:tl_start] + patched_tl + src_body[tl_start + len(tl_block):]
-    src_body = re.sub(r'(?<![.\w$])console\.(?:error|warn)\(([^()]{0,120}Texture Loader[^()]{0,160})\)', '(void 0)', src_body)
-    head_await = "".join(hoisted_imports)
-    if head_await and not src_body.startswith("\n"):
-        head_await += "\n"
-    src_clean = (
-        f"{PRE_ADBLOCK_START_MARKER}\n"
-        f"{_XENO_ADBLOCK_PREINIT_JS}\n"
-        f"{PRE_ADBLOCK_END_MARKER}\n"
-        f"{head_await}"
-        + src_body
-    )
-    sep = "" if src_clean.endswith(";") else ";"
-    return src_clean + sep + "\n" + payload
-
-def _write_json_report(report_path: str | None, report: dict) -> None:
-    if not report_path:
-        return
-    p = Path(report_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
-
-def _load_extra_chunks(chunks_dir: str | None, extra_chunk_paths: list[str] | None) -> list[str]:
-    texts: list[str] = []
-    seen: set[Path] = set()
-    if chunks_dir:
-        d = Path(chunks_dir)
-        if d.is_dir():
-            for p in sorted(d.glob("*.js")):
-                rp = p.resolve()
-                if rp not in seen:
-                    seen.add(rp)
-                    texts.append(p.read_text(encoding="utf-8", errors="ignore"))
-    for raw in extra_chunk_paths or []:
-        p = Path(raw)
-        if p.is_file():
-            rp = p.resolve()
-            if rp not in seen:
-                seen.add(rp)
-                texts.append(p.read_text(encoding="utf-8", errors="ignore"))
-    return texts
-
-def _run_corpus(corpus_dir: Path, strict_anchors: bool = False, allow_missing: bool = False) -> int:
-
-    if not corpus_dir.is_dir():
-        print(f"[!] Corpus directory not found: {corpus_dir}")
-        return 1
-
-    bundles = sorted(p for p in corpus_dir.glob("*/original.js") if p.is_file())
-    if not bundles:
-        bundles = sorted(p for p in corpus_dir.glob("*.js") if p.is_file())
-    if not bundles:
-        print(f"[!] No bundles found in corpus directory: {corpus_dir}")
-        return 1
-
-    print(f"=== CORPUS REGRESSION ({len(bundles)} bundle(s) in {corpus_dir}) ===")
-    failures = 0
-    for bpath in bundles:
-        label = bpath.parent.name if bpath.name == "original.js" else bpath.name
-        chunks_dir = bpath.parent / "chunks"
-        extra_chunks = _load_extra_chunks(str(chunks_dir) if chunks_dir.is_dir() else None, None)
-        src = bpath.read_text(encoding="utf-8", errors="ignore")
-        rep: dict = {}
-        tmp_path: Path | None = None
-        try:
-            out = inject(
-                src,
-                allow_missing=allow_missing,
-                report_out=rep,
-                extra_chunks=extra_chunks,
-                strict_anchors=strict_anchors,
-                quiet_report=True,
-            )
-            fd, tmp_name = tempfile.mkstemp(prefix="xeno_corpus_", suffix=".js")
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            tmp_path.write_text(out, encoding="utf-8")
-            syn_ok = validate_js_syntax(tmp_path)
-            if not syn_ok:
-                failures += 1
-            mode = rep.get("detection_mode", "?")
-            fb = rep.get("fallbacks") or []
-            deg = rep.get("degraded_caps") or []
-            status = "PASS" if syn_ok else "SYNTAX_FAIL"
-            print(
-                f"  [{status}] {label:<36} mode={mode:<9} chunks={len(extra_chunks)} "
-                f"fallbacks={len(fb)} degraded={','.join(deg) or 'none'}"
-            )
-        except Exception as exc:
-            failures += 1
-            print(f"  [FAIL] {label:<36} error={exc}")
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-
-    print(f"=== CORPUS SUMMARY: {len(bundles) - failures}/{len(bundles)} passed ===")
-    return 0 if failures == 0 else 1
-
-def main():
-    ap = argparse.ArgumentParser(description="Auto-port Xeno client into mope.io — AST + shadow tier")
-    ap.add_argument("script", nargs="?", help="path to new client .js")
-    ap.add_argument("-o", "--output", help="output path (default: <name>_with_mod.js)")
-    ap.add_argument("--bundle-url", help="exact mope.io bundle URL to intercept during live runtime validation")
-    ap.add_argument("--chunks-dir", help="directory of auxiliary /c/*.js chunks for multi-chunk symbol resolution")
-    ap.add_argument("--extra-chunk", action="append", default=[], help="path to an auxiliary chunk .js file (repeatable)")
-    ap.add_argument("--runtime-seconds", type=float, default=5.0, help="seconds to monitor live mope.io runtime (default: 5)")
-    ap.add_argument("--skip-runtime", action="store_true", help="skip live mope.io browser runtime validation")
-    ap.add_argument("--strict-runtime", action="store_true", help="fail if runtime validation cannot run (e.g. missing Playwright or Cloudflare)")
-    ap.add_argument("--strict-anchors", action="store_true", help="abort if any non-core anchor is missing instead of degrading capability")
-    ap.add_argument("--allow-missing", action="store_true", help="continue writing output even if core/strict anchors are missing")
-    ap.add_argument("--quiet-report", action="store_true", help="suppress verbose console AUTO-DETECT REPORT block (still writes --json-report)")
-    ap.add_argument("--json-report", help="write structured detection and validation report as JSON")
-    ap.add_argument("--version", default=XENO_MOD_VERSION, help="Xeno modpack version string to embed in output")
-    ap.add_argument("--corpus", help="run offline regression suite over <dir>/*/original.js and exit")
-    args = ap.parse_args()
-
-    if args.corpus:
-        sys.exit(_run_corpus(Path(args.corpus), strict_anchors=args.strict_anchors, allow_missing=args.allow_missing))
-
-    if not args.script:
-        ap.error("script is required unless --corpus is provided")
-
-    extra_chunks = _load_extra_chunks(args.chunks_dir, args.extra_chunk)
-    src = Path(args.script).read_text(encoding="utf-8", errors="ignore")
-    report: dict = {}
-    try:
-        out = inject(
-            src,
-            allow_missing=args.allow_missing,
-            report_out=report,
-            extra_chunks=extra_chunks,
-            strict_anchors=args.strict_anchors,
-            quiet_report=args.quiet_report,
-            mod_version=args.version,
-        )
-    except RuntimeError as exc:
-        report["error"] = str(exc)
-        _write_json_report(args.json_report, report)
-        print(f"\n[!] Aborting: {exc}")
-        sys.exit(1)
-
-    if args.output:
-        out_p = Path(args.output)
-    else:
-        out_p = Path(args.script).with_name(Path(args.script).stem + "_with_mod.js")
-
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(out, encoding="utf-8")
-    report["output_path"] = str(out_p)
-    report["output_bytes"] = out_p.stat().st_size
-
-    syntax_ok = validate_js_syntax(out_p)
-    report["syntax_ok"] = syntax_ok
-    if not syntax_ok:
-        report["error"] = "Syntax validation failed"
-        _write_json_report(args.json_report, report)
-        print("\n[!] Aborting: Generated JS file contains syntax errors. File kept for debugging.")
-        sys.exit(1)
-
-    if not args.skip_runtime:
-        try:
-            runtime_ok = validate_mope_runtime(
-                out_p,
-                bundle_url=args.bundle_url,
-                duration=args.runtime_seconds,
-                strict=args.strict_runtime,
-                expected_caps=report.get("caps"),
-            )
-        except Exception as exc:
-            report["runtime_ok"] = False
-            report["error"] = f"Runtime validation exception: {exc}"
-            _write_json_report(args.json_report, report)
-            print(f"\n[!] Aborting: Runtime validation exception: {exc}")
-            sys.exit(1)
-        report["runtime_ok"] = runtime_ok
-        if not runtime_ok:
-            report["error"] = "Runtime validation failed"
-            _write_json_report(args.json_report, report)
-            print("\n[!] Aborting: Live mope.io runtime validation failed. File kept for debugging.")
-            sys.exit(1)
-    else:
-        report["runtime_ok"] = None
-
-    _write_json_report(args.json_report, report)
-    print(f"\nWritten: {out_p}")
-    print("Mod initialized. Hotkeys handled via GUI in-game.")
-
-if __name__ == "__main__":
-    main()
+    _0x69516e = _0x09c600.b85decode("".join(_0xb2f83117))
+    _0xc3d1e2 = bytearray(len(_0x69516e))
+    for _0x1de73d, _0x1b0596 in enumerate(_0x69516e):
+        _0xc3d1e2[_0x1de73d] = _0x1b0596 ^ _0x687dcabf[(_0x1de73d * 0x7 + _0x5c0e06) % len(_0x687dcabf)] ^ ((_0x1de73d + _0xb03208) & 0xFF)
+    _0x8a7a15 = _0x027b28.decompress(bytes(_0xc3d1e2)).decode("utf-8")
+    exec(compile(_0x8a7a15, _0xa6d3e6.get("__file__", "<xeno>"), "exec"), _0xa6d3e6)
+_0x10c5168c(globals())
+del _0x10c5168c
