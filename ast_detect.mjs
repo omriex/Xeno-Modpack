@@ -1907,9 +1907,16 @@ function detectSymbolsAST(programs) {
 
 const files = process.argv.slice(2);
 const programs = [];
-for (const fp of files) {
-  const raw = fs.readFileSync(fp, 'utf8');
-  const mIdx = raw.lastIndexOf('/* __XENO_MOD_START__ */');
-  programs.push(parseJS(mIdx >= 0 ? raw.slice(0, mIdx) : raw));
+for (let i = 0; i < files.length; i++) {
+  const fp = files[i];
+  try {
+    const raw = fs.readFileSync(fp, 'utf8');
+    const mIdx = raw.lastIndexOf('/* __XENO_MOD_START__ */');
+    const ast = parseJS(mIdx >= 0 ? raw.slice(0, mIdx) : raw);
+    programs.push(ast);
+  } catch (err) {
+    if (i === 0) throw err;
+  }
 }
 process.stdout.write(JSON.stringify(detectSymbolsAST(programs)));
+
